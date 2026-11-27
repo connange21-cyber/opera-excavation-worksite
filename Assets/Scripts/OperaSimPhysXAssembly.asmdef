@@ -1,0 +1,30 @@
+{
+    "name": "OperaSimPhysXAssembly",
+    "rootNamespace": "",
+    "references": [
+        "GUID:870ce330d12521c41ba8a44d9ad3a5fc",
+        "GUID:99491abea1d2e7b47b99bc47c7d66616",
+        "GUID:ba58c43074cf72549aa2ac5937dae44b",
+        "GUID:625bfc588fb96c74696858f2c467e978",
+        "GUID:5db6cbfd5d0e86a46862a70f4b4067f2",
+        "GUID:b1ef917f7a8a86a4eb639ec2352edbf8",
+        "GUID:fee06ebf1a5e62a41be6e04130d2ce07",
+        "GUID:2665a8d13d1b3f18800f46e256720795",
+        "GUID:9c6dda6c7922c624cb7ea9a7f1c7d54a",
+        "GUID:d8b63aba1907145bea998dd612889d6b",
+        "GUID:b46779583a009f04ba9f5f31d0e7e6ac",
+        "GUID:29c3a88a2d55ef0fe9f195f49634a923",
+        "GUID:cc2fab94d9e828c4191acc52711fffdd",
+        "GUID:e9a473e6ad03eae4a89800bf81bd1594",
+        "GUID:fa38f881a10f6314fa784b8975c16eff"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
