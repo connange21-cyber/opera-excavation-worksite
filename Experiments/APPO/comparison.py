@@ -1,4 +1,4 @@
-"""Compare training episodes from matching pivot phases and starting policies."""
+"""Compare training episodes for the selected worksite task and starting policy."""
 
 import csv
 import json
@@ -6,7 +6,8 @@ from pathlib import Path
 from statistics import fmean
 from typing import NamedTuple
 
-from .progress_plot import history_files
+from Training.worksite_phase import STEP_GROUP
+from .progress_plot import child_weights, history_files
 from .build_player import PROJECT
 
 
@@ -14,36 +15,41 @@ class _Episode(NamedTuple):
     number: int
     seed: int
     reward: float
-    rear_contact: bool
+    score: float
+    rear_contact: bool | None
     success: int
     timeout: bool
 
 
-def _completed_rows(files, phase):
+def _completed_rows(files, phase, *, stage="pivot"):
+    step_id = f"{STEP_GROUP[stage]}-{phase}"
     rows = []
     for path, cutoff in files:
         if not path.is_file():
             print(f"비교 기록을 찾을 수 없습니다. {path}")
             continue
         with path.open(encoding="utf-8-sig", newline="") as stream:
-            for row in csv.DictReader(stream):
-                if row.get("step_id") != f"2-{phase}" or not row.get("end") or None in row.values():
+            for row in csv.DictReader(line for line in stream if line.endswith("\n")):
+                if row.get("step_id") != step_id or not row.get("end") or None in row.values():
                     continue
                 number = int(row["episode"])
                 if cutoff is None or number <= cutoff:
                     rows.append(_Episode(number, int(row["layout_seed"]), float(row["reward"]),
-                                         row["pivot_rear_contact"] == "1", int(row["success"]),
-                                         row["end"] == "timeout"))
+                                         float(row["phase_score"]),
+                                         row["pivot_rear_contact"] == "1" if stage == "pivot" else None,
+                                         int(row["success"]), row["end"] in ("timeout", "setup_timeout")))
     return rows
 
 
 def _summarize(label, rows):
+    contact = (f"뒷면 접촉 {fmean(r.rear_contact for r in rows):6.1%} | "
+               if rows[0].rear_contact is not None else "")
     print(f"{label:5} {len(rows):5}판 | 평균 보상 {fmean(r.reward for r in rows):+.3f} | "
-          f"뒷면 접촉 {fmean(r.rear_contact for r in rows):6.1%} | 단계 성공 {fmean(r.success for r in rows):6.1%} | "
+          f"평균 달성도 {fmean(r.score for r in rows):6.1%} | {contact}단계 성공 {fmean(r.success for r in rows):6.1%} | "
           f"시간 초과 {fmean(r.timeout for r in rows):6.1%}")
 
 
-def _plot(records, phase):
+def _plot(records, step_id):
     try:
         import matplotlib.pyplot as plt
     except ImportError:
@@ -56,14 +62,13 @@ def _plot(records, phase):
         rewards = [r.reward for r in rows]
         success = [100 * r.success for r in rows]
         color = colors[name]
-        label = f"{name} ({len(rows)} episodes)" if len(rows) < 100 else None
-        axes[0].scatter(episodes, rewards, s=5, alpha=0.16, color=color, label=label)
-        if len(rows) >= 100:
-            for ax, values in zip(axes, (rewards, success)):
-                means = [fmean(values[i-99:i+1]) for i in range(99, len(values))]
-                ax.plot(episodes[99:], means, color=color, label=name)
+        axes[0].scatter(episodes, rewards, s=5, alpha=0.16, color=color)
+        for ax, values in zip(axes, (rewards, success)):
+            means = [fmean(values[max(0, i-99):i+1]) for i in range(len(values))]
+            ax.plot(episodes, means, color=color, label=name, marker="." if len(rows) == 1 else None)
+    axes[0].set_title(f"Worksite {step_id}")
     axes[0].set_ylabel("Reward")
-    axes[1].set_ylabel(("Rear-contact" if phase == 1 else "Turn") + " success (%, last 100)")
+    axes[1].set_ylabel("Phase success (%, last 100)")
     axes[1].set_xlabel("Completed episode")
     for ax in axes:
         ax.grid(alpha=0.2)
@@ -82,26 +87,44 @@ def compare_runs(result_dir):
     print("Unity 시연용 정책", result / "policy.bin")
     print("체크포인트 폴더", result / "checkpoints")
     print("학습 배치 기록", result / "updates.csv")
-    phase = json.loads((result / "settings.json").read_text(encoding="utf-8-sig"))["phase"]
+    settings = json.loads((result / "settings.json").read_text(encoding="utf-8-sig"))
+    stage, phase = settings.get("stage", "pivot"), settings["phase"]
+    step_id = f"{STEP_GROUP[stage]}-{phase}"
+    print(f"선택 단계 {step_id} ({stage})")
     branch = list(history_files(result))
-    records = {"APPO": _completed_rows(branch, phase)}
-    first_parent = branch[0][0].parent / "parent/policy.bin"
-    # Only compare experiments which actually started with the same weights and optimizer.
-    if first_parent.is_file():
+    records = {"APPO": _completed_rows(branch, phase, stage=stage)}
+    branch_root = branch[0][0].parent
+    first_parent = branch_root / "parent/policy.bin"
+    if not first_parent.is_file():
+        first_parent = branch_root / "checkpoints/episode-000000/policy.bin"
+    children = child_weights(result, settings)
+    # Match initial checkpoint bytes, fixed experts and simulated episode duration.
+    if first_parent.is_file() and children is not None:
         original = first_parent.read_bytes()
-        settings = PROJECT / "UserSettings"
-        for name, paths in (("PPO", settings.glob("WorksiteRuns/*/pivot/run.json")),
-                            ("A3C", settings.glob("WorksiteA3CRuns/*/settings.json"))):
+        user_settings = PROJECT / "UserSettings"
+        for name, paths in (("PPO", user_settings.glob(f"WorksiteRuns/*/{stage}/run.json")),
+                            ("A3C", user_settings.glob("WorksiteA3CRuns/*/settings.json"))):
             for manifest in sorted(paths, reverse=True):
                 info = json.loads(manifest.read_text(encoding="utf-8-sig"))
-                source = info.get("parentCheckpoint") if name == "PPO" else manifest.parent / "parent/policy.bin"
-                if not source or info.get("stage") != "pivot" or info.get("phase") != phase:
+                if info.get("stage") != stage or info.get("phase") != phase:
                     continue
+                args = info.get("settings") or info
+                if args.get("seconds") != settings.get("seconds") or child_weights(manifest.parent, info) != children:
+                    continue
+                if name == "PPO":
+                    # Auto-advancing baselines can have already trained other phases on these weights.
+                    if args.get("phase") != phase:
+                        continue
+                    source = info.get("parentCheckpoint") or manifest.parent / "checkpoints/episode-000000/policy.bin"
+                else:
+                    source = manifest.parent / "parent/policy.bin"
                 csv_path = manifest.with_name("episodes.csv")
                 parent = Path(source)
                 if csv_path.is_file() and parent.is_file() and parent.read_bytes() == original:
-                    records[name] = _completed_rows([(csv_path, None)], phase)
-                    break
+                    rows = _completed_rows([(csv_path, None)], phase, stage=stage)
+                    if rows:
+                        records[name] = rows
+                        break
     print("\n각 실행의 최근 최대 100판")
     for name, rows in records.items():
         if rows:
@@ -122,4 +145,4 @@ def compare_runs(result_dir):
     except (FileNotFoundError, PermissionError, json.JSONDecodeError):
         pass  # The trainer may be publishing a fresh status while the notebook reads it.
     if any(records.values()):
-        _plot({name: rows for name, rows in records.items() if rows}, phase)
+        _plot({name: rows for name, rows in records.items() if rows}, step_id)

@@ -6,12 +6,31 @@ import io
 import json
 import math
 from pathlib import Path
-import struct
 import time
 
+from Training.worksite_phase import STEP_GROUP, checkpoint_info
+
+
+def child_weights(run, info):
+    """Read the frozen expert parameters used to simulate this stage."""
+    from .run_appo import CHILDREN
+    weights = []
+    for child in CHILDREN.get(info.get("stage"), ()):
+        path = run / "children" / child / "policy.bin"
+        if not path.is_file():
+            source = info.get(child)
+            if not source:
+                return None
+            path = run / Path(source)
+            if not path.is_file() and path.parent.name == "frozen":
+                path = run.parent / "frozen" / path.name  # A relocated PPO suite.
+        if not path.is_file():
+            return None
+        weights.append(path.read_bytes())
+    return tuple(weights)
 
 def history_files(run_dir):
-    """Yield (episodes.csv, last included episode) for APPO runs on this branch."""
+    """Yield CSVs and fork cutoffs from the same stage, phase and frozen experts."""
     run = Path(run_dir).resolve()
     chain = {}
     cutoff = None
@@ -30,17 +49,21 @@ def history_files(run_dir):
         if not marker_path.is_file():
             break
         marker = json.loads(marker_path.read_text(encoding="utf-8-sig"))
-        if marker.get("phase", 2) != info["phase"]:
+        stage = info.get("stage", "pivot")
+        if (marker.get("stage", "pivot"), marker.get("phase", 2)) != (stage, info["phase"]):
             break
         parent_run = next((p for p in source.parents if (p / "settings.json").is_file()
                            and (p / "episodes.csv").is_file()), None)
         if parent_run is None:
             break
+        prior = json.loads((parent_run / "settings.json").read_text(encoding="utf-8-sig"))
+        if (prior.get("stage", "pivot"), prior.get("phase", 2)) != (stage, info["phase"]):
+            break
+        weights = child_weights(run, info)
+        if weights is None or weights != child_weights(parent_run, prior):
+            break
         # The child keeps an immutable copy even if the parent's root policy.bin advances.
-        with parent_copy.open("rb") as stream:
-            signature, inputs, episode = struct.unpack("<iii", stream.read(12))
-        if (signature, inputs) != (0x33535741, 158):
-            raise ValueError(f"피벗 부모 정책의 헤더를 확인하세요. {parent_copy}")
+        _, episode = checkpoint_info(run, parent_copy, stage)
         cutoff = episode if cutoff is None else min(cutoff, episode)
         run = parent_run.resolve()
     for run, cutoff in reversed(chain.items()):
@@ -48,9 +71,9 @@ def history_files(run_dir):
 
 
 class LiveRewardPlot:
-    def __init__(self, run_dir, phase=2):
+    def __init__(self, run_dir, phase=2, *, stage="pivot"):
         self.run = Path(run_dir)
-        self.phase = phase
+        self.step_id = f"{STEP_GROUP[stage]}-{phase}"
         self.available = False
         self.handle = None
         self.next_refresh = 0.0
@@ -82,7 +105,7 @@ class LiveRewardPlot:
             data = stream.read()
         end = data.rfind(b"\n") + 1
         for row in csv.DictReader(io.StringIO(data[:end].decode("utf-8")), fieldnames=fields):
-            if row.get("step_id") != f"2-{self.phase}" or not row.get("end"):
+            if row.get("step_id") != self.step_id or not row.get("end"):
                 continue
             episode, reward = int(row["episode"]), float(row["reward"])
             if cutoff is not None and episode > cutoff:
@@ -125,7 +148,7 @@ class LiveRewardPlot:
             ax.plot(self.episodes, self.averages, color="#176884", lw=1.8,
                     label="100-episode average")
             ax.set(xlabel="Completed episode", ylabel="Reward",
-                   title=f"APPO 2-{self.phase}  |  Episode {self.episodes[-1]:,}  |  "
+                   title=f"APPO {self.step_id}  |  Episode {self.episodes[-1]:,}  |  "
                          f"Last {len(self.recent)} mean {self.averages[-1]:+.3f}")
             ax.grid(alpha=.2)
             ax.legend()

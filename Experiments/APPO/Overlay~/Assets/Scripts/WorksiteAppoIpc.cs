@@ -4,13 +4,13 @@ using System.IO;
 
 public static class WorksiteAppoIpc
 {
-    const int ChunkFormat = 0x31525041, WeightsFormat = 0x31575041;
+    const int ChunkFormat = 0x32525041, WeightsFormat = 0x31575041;
 
     public sealed class Chunk
     {
         public int episode, phase, seed, index, version;
         public bool terminal, success;
-        public string end, metricsJson;
+        public string stage, end, metricsJson;
         public float totalReward;
         public DigOnlyPpoPolicy.AppoRollout rollout;
     }
@@ -25,6 +25,7 @@ public static class WorksiteAppoIpc
         using (var writer = Create(path + ".tmp"))
         {
             writer.Write(ChunkFormat);
+            writer.Write(chunk.stage);
             writer.Write(chunk.episode);
             writer.Write(chunk.phase);
             writer.Write(chunk.seed);
@@ -41,6 +42,7 @@ public static class WorksiteAppoIpc
                 writer.Write(step.Action);
                 writer.Write(step.LogProbability);
                 writer.Write(step.Reward);
+                writer.Write(step.DurationSeconds);
                 WriteObservation(writer, step.Observation);
             }
             if (!chunk.terminal) WriteObservation(writer, chunk.rollout.BootstrapObservation);
@@ -48,36 +50,36 @@ public static class WorksiteAppoIpc
         WorksiteRollout.RetrySharing(() => File.Move(path + ".tmp", path));
     }
 
-    public static Chunk ReadChunk(string path, int maxSteps, int expectedPhase)
+    public static Chunk ReadChunk(string path, int maxSteps, WorksiteJob job)
     {
         using var reader = Open(path);
         if (reader.ReadInt32() != ChunkFormat) throw new InvalidDataException("Unknown APPO rollout format.");
         var chunk = new Chunk {
-            episode = reader.ReadInt32(), phase = reader.ReadInt32(), seed = reader.ReadInt32(),
+            stage = reader.ReadString(), episode = reader.ReadInt32(), phase = reader.ReadInt32(), seed = reader.ReadInt32(),
             index = reader.ReadInt32(), version = reader.ReadInt32(), terminal = reader.ReadBoolean(),
             success = reader.ReadBoolean(), totalReward = Finite(reader),
             end = reader.ReadString(), metricsJson = reader.ReadString()
         };
         int count = reader.ReadInt32();
-        if (chunk.episode < 1 || chunk.index < 1 || expectedPhase < 1 || expectedPhase > 2 ||
-            chunk.phase != expectedPhase || chunk.version < 0 ||
+        if (chunk.episode != job.episode || chunk.seed != job.seed || chunk.index < 1 ||
+            chunk.stage != job.stage || chunk.phase != job.phase || chunk.version < 0 ||
             count < 0 || count > maxSteps || (!chunk.terminal && count != maxSteps) ||
             (chunk.terminal ? chunk.end.Length == 0 || chunk.metricsJson.Length == 0 :
                 chunk.end.Length != 0 || chunk.metricsJson.Length != 0 || chunk.success))
             throw new InvalidDataException("Invalid APPO rollout boundary.");
-        long words = (long)count * (WorksiteJob.Inputs + 3) + (chunk.terminal ? 0 : WorksiteJob.Inputs);
+        long words = (long)count * (WorksiteJob.Inputs + 4) + (chunk.terminal ? 0 : WorksiteJob.Inputs);
         if (reader.BaseStream.Length - reader.BaseStream.Position != words * sizeof(float))
             throw new InvalidDataException("APPO rollout data has an unexpected size.");
         var steps = new List<DigOnlyPpoPolicy.Step>(count);
-        int actions = WorksiteJob.Actions("pivot");
+        int actions = WorksiteJob.Actions(job.stage);
         for (int i = 0; i < count; i++)
         {
             var step = new DigOnlyPpoPolicy.Step {
                 Action = reader.ReadInt32(), LogProbability = Finite(reader), Reward = Finite(reader),
-                Observation = ReadValues(reader, WorksiteJob.Inputs)
+                DurationSeconds = Finite(reader), Observation = ReadValues(reader, WorksiteJob.Inputs)
             };
-            if (step.Action < 0 || step.Action >= actions || step.LogProbability > .00001f)
-                throw new InvalidDataException("Invalid APPO action or behavior log probability.");
+            if (step.Action < 0 || step.Action >= actions || step.LogProbability > .00001f || step.DurationSeconds <= 0f)
+                throw new InvalidDataException("Invalid APPO action, duration, or behavior log probability.");
             steps.Add(step);
         }
         chunk.rollout = new DigOnlyPpoPolicy.AppoRollout {

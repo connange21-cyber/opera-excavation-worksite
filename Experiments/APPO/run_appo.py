@@ -1,4 +1,4 @@
-"""Launch the pivot rear-contact and supported-turn experiments."""
+"""Launch one phase of a Worksite expert or manager policy with APPO."""
 
 from datetime import datetime
 import json
@@ -9,15 +9,31 @@ import time
 from uuid import uuid4
 
 from .build_player import PROJECT, LOGS, build_player
-from Training.worksite_phase import PIVOT_EVALUATION_RULE, checkpoint_info, passed_checkpoint
+from Training.worksite_phase import EVALUATION_RULE, PIVOT_EVALUATION_RULE, STEP_GROUP, checkpoint_info, passed_checkpoint
 
 RUNS = PROJECT / "UserSettings/WorksiteAPPORuns"
-PHASE_NAMES = {1: "rear_contact", 2: "turn"}
-CHECKPOINT_FORMAT = "worksite-appo-pivot-rear-v2"
+PHASE_NAMES = {
+    "drive": ("approach", "park"),
+    "pivot": ("rear_contact", "turn", "land"),
+    "move": ("park",),
+    "scoop": ("align", "cut", "load", "lift", "hold"),
+    "dump": ("deposit", "deliver"),
+}
+CHILDREN = {"move": ("drive", "pivot"), "dump": ("scoop",)}
+CHECKPOINT_FORMAT = "worksite-appo-v3"
+LEGACY_PIVOT_FORMAT = "worksite-appo-pivot-rear-v2"
 
 
-def _previous_contact_policy():
-    """A finished APPO contact run, or a contact policy certified by the PPO evaluator."""
+def _valid_marker(marker, stage):
+    if marker.get("stage") != stage:
+        return False
+    if marker.get("format") == LEGACY_PIVOT_FORMAT:
+        return stage == "pivot" and marker.get("phase") in (1, 2)
+    return marker.get("format") == CHECKPOINT_FORMAT and marker.get("phase") in range(1, len(PHASE_NAMES[stage]) + 1)
+
+
+def _completed_policy(stage, phase):
+    """Prefer a completed APPO run of this exact phase, then a PPO evaluation pass."""
     for path in sorted(RUNS.glob("*/status.json"), reverse=True):
         try:
             status = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -26,50 +42,90 @@ def _previous_contact_policy():
             marker = json.loads(path.with_name("appo.json").read_text(encoding="utf-8-sig"))
         except (FileNotFoundError, PermissionError, json.JSONDecodeError):
             continue
-        if marker.get("format") != CHECKPOINT_FORMAT or marker.get("stage") != "pivot" or marker.get("phase") != 1:
+        if not _valid_marker(marker, stage) or marker.get("phase") != phase:
             continue
         snapshot = path.parent / (marker.get("checkpoint") or "policy.bin")
         if snapshot.is_file() and snapshot.with_name("appo.json").is_file():
             return snapshot
-    return passed_checkpoint(PROJECT, "pivot", 1)
+    try:
+        return passed_checkpoint(PROJECT, stage, phase)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"{STEP_GROUP[stage]}-{phase} ({stage}) 완료 APPO 정책이나 평가를 통과한 PPO 정책을 찾을 수 없습니다. "
+            "해당 단계를 먼저 실행하거나 사용할 policy.bin 경로를 설정하세요."
+        ) from exc
 
 
-def _start(phase, value):
-    if type(phase) is not int or phase not in PHASE_NAMES:
-        raise ValueError("APPO 피벗 단계는 1(뒷면 접촉) 또는 2(하부 회전)입니다.")
-    if value is None and phase == 1:
-        return None, 0
-    if value == "previous" and phase == 1:
-        raise ValueError("2-1을 처음부터 시작하려면 RESUME_FROM=None으로 설정하세요.")
-    if value is None or value == "previous":
-        value = _previous_contact_policy()
+def _checkpoint(stage, phase, value):
     path = (PROJECT / Path(value).expanduser()).resolve()
     marker_path = path.with_name("appo.json")
     if path.name == "policy.bin" and marker_path.is_file():
         marker = json.loads(marker_path.read_text(encoding="utf-8-sig"))
-        if marker.get("format") != CHECKPOINT_FORMAT or marker.get("phase") not in range(1, phase + 1):
-            raise ValueError(f"새 2-{phase} 보상에서 이어받을 수 없는 APPO 체크포인트입니다. {path}")
+        if not _valid_marker(marker, stage) or marker["phase"] > phase:
+            raise ValueError(f"{STEP_GROUP[stage]}-{phase} ({stage})에 사용할 수 없는 APPO 체크포인트입니다. {path}")
         if marker.get("checkpoint"):
-            path = path.parent / marker["checkpoint"]
+            snapshot = path.parent / "checkpoints" / f"episode-{marker['completed']:06d}" / "policy.bin"
+            if (path.parent / marker["checkpoint"]).resolve() != snapshot or not snapshot.with_name("appo.json").is_file():
+                raise ValueError(f"APPO 체크포인트 목록을 확인하세요. {marker_path}")
+            path = snapshot
     elif path.with_name("run.json").is_file():
         prior = json.loads(path.with_name("run.json").read_text(encoding="utf-8-sig"))
-        if (prior.get("stage") != "pivot" or prior.get("phase") not in range(1, phase + 1)
-                or prior.get("evaluationRule") != PIVOT_EVALUATION_RULE):
-            raise ValueError(f"새 2-{phase} 보상에서 이어받을 수 없는 PPO 체크포인트입니다. {path}")
-    return checkpoint_info(PROJECT, path, "pivot")
+        rule = PIVOT_EVALUATION_RULE if stage == "pivot" else EVALUATION_RULE
+        if (prior.get("stage") != stage or prior.get("phase") not in range(1, phase + 1)
+                or prior.get("evaluationRule") != rule):
+            raise ValueError(f"{STEP_GROUP[stage]}-{phase} ({stage})에 사용할 수 없는 PPO 체크포인트입니다. {path}")
+    return checkpoint_info(PROJECT, path, stage)
 
 
-def prepare_run(*, episodes, phase=2, resume_from=None, **options):
+def _inputs(stage, phase, resume_from, experts):
+    if stage not in PHASE_NAMES:
+        raise ValueError(f"학습할 정책을 선택하세요. {', '.join(PHASE_NAMES)}")
+    if phase is None:
+        phase = 2 if stage == "pivot" else 1  # Preserve the original APPO launch default.
+    if type(phase) is not int or not 1 <= phase <= len(PHASE_NAMES[stage]):
+        raise ValueError(f"{stage}의 phase 범위는 1~{len(PHASE_NAMES[stage])}입니다.")
+    if phase == 1 and resume_from == "previous":
+        raise ValueError("첫 단계는 새 가중치(None) 또는 같은 정책의 체크포인트로 시작하세요.")
+    if phase > 1 and resume_from in (None, "previous"):
+        resume_from = _completed_policy(stage, phase - 1)
+    source, start = _checkpoint(stage, phase, resume_from) if resume_from is not None else (None, 0)
+
+    inherited = {}
+    if source is not None:
+        for name in ("appo.json", "run.json"):
+            manifest = source.with_name(name)
+            if manifest.is_file():
+                inherited = json.loads(manifest.read_text(encoding="utf-8-sig"))
+                break
+    children = {}
+    for child, value in experts.items():
+        if child not in CHILDREN.get(stage, ()):
+            if value is not None:
+                raise ValueError(f"{stage} 학습에는 {child} 하위 정책을 사용하지 않습니다.")
+            continue
+        last_phase = len(PHASE_NAMES[child])
+        if value in (None, "latest") and inherited.get(child):
+            value = source.parent / inherited[child]
+        if value in (None, "latest"):
+            value = _completed_policy(child, last_phase)
+        children[child], _ = _checkpoint(child, last_phase, value)
+    return phase, source, start, children
+
+
+def prepare_run(*, episodes, stage="pivot", phase=None, resume_from=None, drive=None, pivot=None, scoop=None, **options):
     """Translate the notebook's cumulative target into episodes to add to this checkpoint."""
-    source, start = _start(phase, resume_from)
+    phase, source, start, children = _inputs(stage, phase, resume_from, dict(drive=drive, pivot=pivot, scoop=scoop))
     if type(episodes) is not int or episodes <= start:
         raise ValueError(f"EPISODES는 누적 최종 회차입니다. {start:,}보다 큰 정수를 입력하세요.")
-    print(f"출발 정책  {source or '새 가중치'}\n2-{phase} {PHASE_NAMES[phase]}  "
+    print(f"출발 정책  {source or '새 가중치'}\n{STEP_GROUP[stage]}-{phase} {PHASE_NAMES[stage][phase - 1]}  "
           f"{start + 1:,}~{episodes:,}회 (추가 {episodes - start:,}판)")
-    return dict(phase=phase, resume_from=source, additional_episodes=episodes - start, **options)
+    for child, path in children.items():
+        print(f"고정 {child} 정책  {path}")
+    return dict(stage=stage, phase=phase, resume_from=source, additional_episodes=episodes - start,
+                **children, **options)
 
 
-def _progress(player, config_file, log, destination, live_plot=False, phase=2):
+def _progress(player, config_file, log, destination, live_plot=False, stage="pivot", phase=2):
     command = [player, "-batchmode", "-nographics", "-job-worker-count", "1",
                "-worksiteAPPOTrain", config_file, "-logFile", log]
     print(f"APPO 결과 폴더 | {destination}\nUnity 로그 | {log}", flush=True)
@@ -79,7 +135,7 @@ def _progress(player, config_file, log, destination, live_plot=False, phase=2):
     plot = None
     if live_plot:
         from .progress_plot import LiveRewardPlot
-        plot = LiveRewardPlot(destination, phase=phase)
+        plot = LiveRewardPlot(destination, stage=stage, phase=phase)
     with subprocess.Popen(command, cwd=PROJECT, creationflags=subprocess.CREATE_NO_WINDOW) as child:
         try:
             while True:
@@ -121,7 +177,8 @@ def _progress(player, config_file, log, destination, live_plot=False, phase=2):
                            f"Unity 로그 | {log}")
 
 
-def train(*, resume_from=None, phase=2, additional_episodes=1000, workers=16, rollout_steps=20, batch_steps=256,
+def train(*, resume_from=None, stage="pivot", phase=None, drive=None, pivot=None, scoop=None,
+          additional_episodes=1000, workers=16, rollout_steps=20, batch_steps=256,
           epochs=3, clip_epsilon=0.2, max_policy_lag=4, learning_rate=0.0001, episode_seconds=60,
           time_scale=100, seed=42, checkpoint_every=100, live_plot=False):
     for name, value in dict(additional_episodes=additional_episodes, workers=workers, rollout_steps=rollout_steps,
@@ -135,22 +192,23 @@ def train(*, resume_from=None, phase=2, additional_episodes=1000, workers=16, ro
     if not (0 < clip_epsilon < 1 and 0 < time_scale <= 100 and math.isfinite(episode_seconds)
             and episode_seconds > 0 and math.isfinite(learning_rate) and learning_rate > 0):
         raise ValueError("클립은 0~1 사이, 배속은 0 초과 100 이하, 시간과 학습률은 양의 유한수여야 합니다.")
-    source, start = _start(phase, resume_from)
+    phase, source, start, children = _inputs(stage, phase, resume_from, dict(drive=drive, pivot=pivot, scoop=scoop))
+    step_id = f"{STEP_GROUP[stage]}-{phase}"
     player = build_player()
     ident = uuid4().hex[:12]
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    destination = RUNS / f"{stamp}_2-{phase}_pivot_appo_{ident}"
+    destination = RUNS / f"{stamp}_{step_id}_{stage}_appo_{ident}"
     LOGS.mkdir(parents=True, exist_ok=True)
     config_file, log = LOGS / f"config-{ident}.json", LOGS / f"train-{ident}.log"
-    config = dict(stage="pivot", phase=phase, outputRoot=str(destination), resumeFrom=str(source or ""),
+    config = dict(stage=stage, phase=phase, outputRoot=str(destination), resumeFrom=str(source or ""),
                   episodes=additional_episodes, workers=workers, rolloutSteps=rollout_steps,
                   batchSteps=batch_steps, epochs=epochs, clipEpsilon=clip_epsilon, maxPolicyLag=max_policy_lag,
                   seconds=episode_seconds, timeScale=time_scale, seed=seed, learningRate=learning_rate,
-                  checkpointEvery=checkpoint_every)
+                  checkpointEvery=checkpoint_every, **{key: str(path) for key, path in children.items()})
     config_file.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"출발 정책 | {source or '새 가중치'}\n2-{phase} pivot/{PHASE_NAMES[phase]} | {start} → {start + additional_episodes}회 | "
+    print(f"출발 정책 | {source or '새 가중치'}\n{step_id} {stage}/{PHASE_NAMES[stage][phase - 1]} | {start} → {start + additional_episodes}회 | "
           f"워커 {workers} | 수집 {rollout_steps}스텝 | 학습 배치 {batch_steps}스텝", flush=True)
-    _progress(player, config_file, log, destination, live_plot=live_plot, phase=phase)
+    _progress(player, config_file, log, destination, live_plot=live_plot, stage=stage, phase=phase)
     status = json.loads((destination / "status.json").read_text(encoding="utf-8-sig"))
     if status["state"] != "complete" or status["completed"] != start + additional_episodes:
         raise RuntimeError(f"학습 종료 상태를 확인하세요. {destination / 'status.json'}")

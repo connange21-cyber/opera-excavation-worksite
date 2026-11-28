@@ -24,8 +24,7 @@ public sealed partial class WorksitePpoWorker
 
     void BeginAppoEpisode(WorksiteJob settings)
     {
-        if (appoSteps > 0 && (settings.stage != "pivot" || settings.phase < 1 || settings.phase > 2))
-            throw new ArgumentException("This APPO experiment supports pivot phases 2-1 and 2-2.");
+        if (appoSteps > 0) WorksiteJob.StepId(settings.stage, settings.phase);
         appoIndex = 0;
         appoVersion = settings.version;
     }
@@ -63,7 +62,7 @@ public sealed partial class WorksitePpoWorker
             }
         }
         var chunk = new WorksiteAppoIpc.Chunk {
-            episode = job.episode, phase = job.phase, seed = job.seed, index = index, version = appoVersion,
+            stage = job.stage, episode = job.episode, phase = job.phase, seed = job.seed, index = index, version = appoVersion,
             terminal = terminal, success = terminal && episode.Success, totalReward = totalReward,
             end = terminal ? episode.End : "", metricsJson = terminal ? episode.MetricsJson : "",
             rollout = new DigOnlyPpoPolicy.AppoRollout {

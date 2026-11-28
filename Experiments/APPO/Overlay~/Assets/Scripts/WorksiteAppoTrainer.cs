@@ -11,12 +11,13 @@ using Debug = UnityEngine.Debug;
 // Workers collect independent segments while this process owns the optimizer and publishes policies.
 public sealed class WorksiteAppoTrainer
 {
-    const string PolicyFile = "policy.bin", MarkerFile = "appo.json", Format = "worksite-appo-pivot-rear-v2";
+    const string PolicyFile = "policy.bin", MarkerFile = "appo.json", Format = "worksite-appo-v3";
+    const string LegacyPivotFormat = "worksite-appo-pivot-rear-v2";
 
     [Serializable]
     sealed class Settings
     {
-        public string outputRoot, resumeFrom, stage = "pivot";
+        public string outputRoot, resumeFrom, stage = "pivot", drive, pivot, scoop;
         public int phase = 2, episodes = 1000, workers = 16, rolloutSteps = 20, seed = 42, checkpointEvery = 1000;
         public int batchSteps = 256, maxPolicyLag = 4, epochs = 3;
         public float seconds = 60f, timeScale = 100f, learningRate = .0001f, clipEpsilon = .2f;
@@ -25,7 +26,7 @@ public sealed class WorksiteAppoTrainer
     [Serializable]
     sealed class Marker
     {
-        public string format, stage, checkpoint;
+        public string format, stage, checkpoint, drive, pivot, scoop;
         public int phase, completed, updates, lastAssigned, optimizerSteps;
     }
 
@@ -84,8 +85,8 @@ public sealed class WorksiteAppoTrainer
     void Run(string configPath)
     {
         JsonUtility.FromJsonOverwrite(File.ReadAllText(configPath), settings);
-        if (settings.stage != "pivot" || settings.phase < 1 || settings.phase > 2)
-            throw new ArgumentException("This APPO experiment supports pivot phases 2-1 and 2-2.");
+        // The shared stage table excludes the combined, manual handoff demonstration.
+        status.stepId = WorksiteJob.StepId(settings.stage, settings.phase);
         if (string.IsNullOrWhiteSpace(settings.outputRoot) ||
             settings.episodes < 1 || settings.workers < 1 || settings.rolloutSteps < 1 || settings.checkpointEvery < 1 ||
             settings.batchSteps < 1 || settings.maxPolicyLag < 0 || settings.epochs < 1 ||
@@ -97,7 +98,6 @@ public sealed class WorksiteAppoTrainer
         status.stage = settings.stage;
         status.phase = settings.phase;
         status.phaseName = WorksiteJob.PhaseNames(settings.stage)[settings.phase - 1];
-        status.stepId = WorksiteJob.StepId(settings.stage, settings.phase);
         Directory.CreateDirectory(settings.outputRoot);
         if (Directory.EnumerateFileSystemEntries(settings.outputRoot).Any())
             throw new IOException("APPO requires a new or empty run folder: " + settings.outputRoot);
@@ -106,6 +106,13 @@ public sealed class WorksiteAppoTrainer
         try
         {
             InitializePolicy();
+            if (settings.stage == "move")
+            {
+                settings.drive = FreezeChild("drive", settings.drive);
+                settings.pivot = FreezeChild("pivot", settings.pivot);
+            }
+            if (settings.stage == "dump")
+                settings.scoop = FreezeChild("scoop", settings.scoop);
             status.target = checked(status.completed + settings.episodes);
             lastToAssign = checked(status.lastAssigned + settings.episodes);
             WriteJson("settings.json", settings);
@@ -174,10 +181,9 @@ public sealed class WorksiteAppoTrainer
         string path = WorksiteAppoIpc.ChunkPath(worker.box, worker.job.episode, worker.index + 1);
         if (!File.Exists(path)) return false;
         WorksiteAppoIpc.Chunk chunk = null;
-        WorksiteRollout.RetrySharing(() => chunk = WorksiteAppoIpc.ReadChunk(path, settings.rolloutSteps, worker.job.phase));
+        WorksiteRollout.RetrySharing(() => chunk = WorksiteAppoIpc.ReadChunk(path, settings.rolloutSteps, worker.job));
         int count = chunk.rollout.Steps.Count;
-        if (chunk.episode != worker.job.episode || chunk.seed != worker.job.seed ||
-            chunk.index != worker.index + 1 || chunk.version < worker.behaviorVersion || chunk.version > status.updates ||
+        if (chunk.index != worker.index + 1 || chunk.version < worker.behaviorVersion || chunk.version > status.updates ||
             (!chunk.terminal && count != settings.rolloutSteps))
             throw new InvalidDataException($"Unexpected APPO segment from worker {worker.id}.");
         WorksiteRollout.RetrySharing(() => File.Delete(path));
@@ -261,9 +267,11 @@ public sealed class WorksiteAppoTrainer
         else if (File.Exists(Path.Combine(directory, "run.json")))
         {
             var prior = JsonUtility.FromJson<PpoParent>(WorksiteRollout.ReadSharedText(Path.Combine(directory, "run.json")));
+            string evaluationRule = settings.stage == "pivot" ? "worksite-mean95-and-success95-of100-pivot-rear-v2"
+                                                            : "worksite-mean95-and-success95-of100-v1";
             if (prior == null || prior.stage != settings.stage || prior.phase < 1 || prior.phase > settings.phase ||
-                prior.evaluationRule != "worksite-mean95-and-success95-of100-pivot-rear-v2")
-                throw new InvalidDataException("PPO checkpoint has an incompatible pivot phase or reward version: " + source);
+                prior.evaluationRule != evaluationRule)
+                throw new InvalidDataException("PPO checkpoint has an incompatible stage, phase, or reward version: " + source);
         }
         string parent = Path.Combine(Directory.CreateDirectory(Path.Combine(settings.outputRoot, "parent")).FullName, PolicyFile);
         using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
@@ -285,9 +293,23 @@ public sealed class WorksiteAppoTrainer
     {
         string path = Path.Combine(directory, MarkerFile);
         var marker = JsonUtility.FromJson<Marker>(WorksiteRollout.ReadSharedText(path));
-        if (marker == null || marker.format != Format || marker.stage != settings.stage || marker.phase < 1 || marker.phase > settings.phase)
+        if (marker == null || marker.stage != settings.stage || marker.phase < 1 || marker.phase > settings.phase ||
+            (marker.format != Format && !(marker.format == LegacyPivotFormat && marker.stage == "pivot" && marker.phase <= 2)))
             throw new InvalidDataException("Incompatible APPO checkpoint: " + path);
         return marker;
+    }
+
+    string FreezeChild(string stage, string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            throw new InvalidDataException($"{settings.stage} requires a frozen {stage} policy.");
+        string directory = Directory.CreateDirectory(Path.Combine(settings.outputRoot, "children", stage)).FullName;
+        string target = Path.Combine(directory, PolicyFile);
+        using (var input = new FileStream(Path.GetFullPath(path), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            input.CopyTo(output);
+        DigOnlyPpoPolicy.LoadWorksite(target, stage);
+        return target;
     }
 
     Worker Launch(int id)
@@ -319,6 +341,7 @@ public sealed class WorksiteAppoTrainer
         string policy = Path.Combine(worker.box, "assignment-policy.bin");
         model.Save(policy);
         worker.job = new WorksiteJob { stage = settings.stage, phase = settings.phase, policy = policy,
+            drive = settings.drive, pivot = settings.pivot, scoop = settings.scoop,
             version = status.updates, episode = assignment, seed = LayoutSeed(assignment), seconds = settings.seconds, timeScale = settings.timeScale };
         worker.index = 0;
         worker.behaviorVersion = status.updates;
@@ -334,12 +357,25 @@ public sealed class WorksiteAppoTrainer
         var marker = new Marker { format = Format, stage = settings.stage, phase = settings.phase,
             completed = status.completed, updates = status.updates, lastAssigned = status.lastAssigned, optimizerSteps = model.AppoUpdateCount };
         model.Save(Path.Combine(pending, PolicyFile));
-        WorksiteTrainer.AtomicText(Path.Combine(pending, MarkerFile), JsonUtility.ToJson(marker, true));
+        WriteMarker(pending, marker);
         Directory.Move(pending, folder);
         status.checkpoint = Path.Combine(folder, PolicyFile);
         model.Save(Path.Combine(settings.outputRoot, PolicyFile));
         marker.checkpoint = Path.Combine("checkpoints", name, PolicyFile);
-        WriteJson(MarkerFile, marker);
+        WriteMarker(settings.outputRoot, marker);
+    }
+
+    void WriteMarker(string directory, Marker marker)
+    {
+        // The whole run remains portable; snapshots reference the same immutable children.
+        if (settings.stage == "move")
+        {
+            marker.drive = Path.GetRelativePath(directory, settings.drive);
+            marker.pivot = Path.GetRelativePath(directory, settings.pivot);
+        }
+        if (settings.stage == "dump")
+            marker.scoop = Path.GetRelativePath(directory, settings.scoop);
+        WorksiteTrainer.AtomicText(Path.Combine(directory, MarkerFile), JsonUtility.ToJson(marker, true));
     }
 
     StreamWriter NewCsv(string name, string header)

@@ -70,6 +70,7 @@ public sealed partial class DigOnlyPpoPolicy
         var targets = new AppoTarget[count];
         int offset = 0;
         double sum = 0, squares = 0, totalImportance = 0;
+        bool manager = checkpointMagic == WorksiteMagic + WorksiteJob.MoveIndex;
         foreach (AppoRollout rollout in rollouts)
         {
             float nextValue = rollout.BootstrapObservation == null ? 0f : AppoValue(rollout.BootstrapObservation);
@@ -78,14 +79,18 @@ public sealed partial class DigOnlyPpoPolicy
             {
                 Step step = rollout.Steps[i];
                 if (step == null || (uint)step.Action >= actionCount || !float.IsFinite(step.Reward) ||
-                    !float.IsFinite(step.LogProbability) || step.LogProbability > 0f)
+                    !float.IsFinite(step.LogProbability) || step.LogProbability > 0f ||
+                    !float.IsFinite(step.DurationSeconds) || step.DurationSeconds <= 0f)
                     throw new InvalidDataException("Invalid action, reward, or behavior log probability in APPO rollout.");
                 float value = AppoValue(step.Observation);
                 float logRef = LogProbability(step.Action);
                 float importance = (float)Math.Exp(Math.Min(0f, logRef - step.LogProbability));
-                float tdError = step.Reward + Gamma * nextValue - value;
-                float trace = value + importance * (tdError + Gamma * Lambda * (nextTrace - nextValue));
-                float advantage = step.Reward + Gamma * nextTrace - value;
+                // Match the PPO manager's semi-Markov discount for variable-duration options.
+                float discount = manager ? (float)Math.Pow(Gamma, step.DurationSeconds) : Gamma;
+                float lambda = manager ? (float)Math.Pow(Lambda, step.DurationSeconds) : Lambda;
+                float tdError = step.Reward + discount * nextValue - value;
+                float trace = value + importance * (tdError + discount * lambda * (nextTrace - nextValue));
+                float advantage = step.Reward + discount * nextTrace - value;
                 if (!float.IsFinite(advantage) || !float.IsFinite(trace)) throw new ArithmeticException("Non-finite APPO target.");
                 targets[offset + i] = new AppoTarget {
                     Step = step, ReferenceLogProbability = logRef, Importance = importance,
