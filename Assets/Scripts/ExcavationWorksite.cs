@@ -24,11 +24,15 @@ public sealed class ExcavationWorksite : MonoBehaviour
     double baselineCut, baselineFill;
     readonly float[] cellVolumes = new float[GridSide * GridSide];
     float payloadLitres, cutLitres, fillLitres, nextDisplay;
-    int driveCommand, jointCommand, appliedDrive;
+    int driveCommand, jointCommand;
+    internal int AppliedDrive { get; private set; }
     readonly BucketPivotTraining.WorksitePivotObservations pivot = new();
     Vector3 lastTarget;
     bool directBearing;
-    bool showPivotContacts;
+    bool pivotStage;
+    bool separateTravelAndSwing;
+    bool travelPendingStop;
+    bool swingPendingStop;
 
     internal float BucketVolumeM3 => bucketVolumeM3;
     internal Vector3 TravelTarget => travelTarget.position;
@@ -39,15 +43,17 @@ public sealed class ExcavationWorksite : MonoBehaviour
     {
         if (!Map || !Rig) throw new InvalidOperationException("Wait for the worksite to start before creating a stage.");
         keyboardControl = manual;
-        showPivotContacts = stage == "pivot";
+        travelPendingStop = false;
+        swingPendingStop = false;
+        pivotStage = stage == "pivot";
         directBearing = true;
         ActiveLayoutSeed = seed;
         SetCommand(StraightDriveTraining.Brake, BucketPivotArea.Hold);
-        appliedDrive = StraightDriveTraining.Brake;
+        AppliedDrive = StraightDriveTraining.Brake;
         Map.ResetStageLayout(seed, stage, phase);
         Map.ResetMachine();
         // Every skill starts with the same dynamic rig used at a combined handoff.
-        // Neutral tracks still use the ordinary wheel-contact brake and release it on swing.
+        // The wheel contacts supply the holding force while the tracks are parked.
         if (Rig.Chassis.isKinematic || Map.Machine.Find("base_link").GetComponent<ArticulationBody>().immovable ||
             Rig.Chassis.constraints != RigidbodyConstraints.None)
             throw new InvalidOperationException("Worksite policies require a free chassis and movable articulation root.");
@@ -104,14 +110,18 @@ public sealed class ExcavationWorksite : MonoBehaviour
     }
 
     // A future controller can own the two commands with keyboardControl off in the Inspector.
-    public void SetCommand(int driveAction, int jointAction)
+    public void SetCommand(int driveAction, int jointAction, bool pivotOption = false)
     {
         if (driveAction < 0 || driveAction >= StraightDriveTraining.ActionCount ||
             jointAction < 0 || jointAction >= BucketPivotArea.ActionCount)
             throw new ArgumentOutOfRangeException("Unknown worksite command");
-        driveCommand = driveAction;
+        // Pivot experts and the operator may reposition between swings. Swing wins a simultaneous request.
+        separateTravelAndSwing = keyboardControl || pivotStage || pivotOption;
+        driveCommand = separateTravelAndSwing && IsSwing(jointAction) ? StraightDriveTraining.Brake : driveAction;
         jointCommand = jointAction;
     }
+
+    static bool IsSwing(int joint) => joint == BucketPivotArea.SwingPositive || joint == BucketPivotArea.SwingNegative;
 
     void Update()
     {
@@ -145,11 +155,25 @@ public sealed class ExcavationWorksite : MonoBehaviour
     void FixedUpdate()
     {
         if (!Rig) return;
-        // A pivot manoeuvre may include track motion; preserve its heading and lift history between decisions.
         if (lastTarget != travelTarget.position) ResetPivotReference();
         pivot.Tick(Time.fixedDeltaTime);
-        Rig.ApplyWorksiteCommand(driveCommand, jointCommand, Time.fixedDeltaTime);
-        appliedDrive = driveCommand;
+        if (travelPendingStop && driveCommand == StraightDriveTraining.Brake)
+        {
+            var velocity = Vector3.ProjectOnPlane(Rig.Chassis.linearVelocity, Vector3.up);
+            travelPendingStop = velocity.sqrMagnitude > StraightDriveTraining.SpeedTolerance * StraightDriveTraining.SpeedTolerance;
+        }
+        bool wantsSwing = IsSwing(jointCommand);
+        if (swingPendingStop && !wantsSwing)
+            swingPendingStop = Mathf.Abs(Rig.JointVelocity(3)) > BucketPivotArea.SwingStopSpeed;
+
+        // Only wait for motion that was commanded. A planted bucket can move the chassis during a pivot.
+        int drive = separateTravelAndSwing && swingPendingStop ? StraightDriveTraining.Brake : driveCommand;
+        int joint = separateTravelAndSwing && travelPendingStop && wantsSwing ? BucketPivotArea.Hold : jointCommand;
+        if (drive != StraightDriveTraining.Brake) travelPendingStop = true;
+        if (IsSwing(joint)) swingPendingStop = true;
+        bool allowBrakeRelease = !separateTravelAndSwing || !travelPendingStop;
+        Rig.ApplyWorksiteCommand(drive, joint, Time.fixedDeltaTime, allowBrakeRelease);
+        AppliedDrive = drive;
         if (!Application.isBatchMode && Time.unscaledTime >= nextDisplay)
         {
             UpdateDisplay();
@@ -159,12 +183,14 @@ public sealed class ExcavationWorksite : MonoBehaviour
 
     void OnDisable()
     {
+        travelPendingStop = false;
+        swingPendingStop = false;
         SetCommand(StraightDriveTraining.Brake, 0);
-        appliedDrive = StraightDriveTraining.Brake;
-        if (Rig && Map.Tracks) Rig.ApplyWorksiteCommand(driveCommand, jointCommand, 0f);
+        AppliedDrive = StraightDriveTraining.Brake;
+        if (Rig && Map.Tracks) Rig.ApplyWorksiteCommand(driveCommand, jointCommand, 0f, allowBrakeRelease: false);
     }
 
-    public void Observe(float[] values) => Observe(values, appliedDrive, 1f);
+    public void Observe(float[] values) => Observe(values, AppliedDrive, 1f);
 
     // Manual mode has no deadline; callers with an episode clock supply the remaining fraction.
     public void Observe(float[] values, int previousDriveAction, float remainingDigFraction)
@@ -224,11 +250,11 @@ public sealed class ExcavationWorksite : MonoBehaviour
         GUILayout.Label($"버킷 {payloadLitres:F1} L    남은 절토 {cutLitres:F0} L    남은 성토 {fillLitres:F0} L");
         if (keyboardControl)
         {
-            GUILayout.Label("↑ 전진   ↓ 후진   ← → 스윙   |   땅 우클릭: 이동 목표 표시");
+            GUILayout.Label("↑ 전진   ↓ 후진   ← → 정차 후 스윙   |   땅 우클릭: 이동 목표 표시");
             GUILayout.Label("관절 − / +    붐 Q / A    암 W / S    버킷 E / D");
         }
         GUILayout.Label($"통합 관측 {ObservationCount}개   |   배치 시드 {ActiveLayoutSeed}");
-        if (showPivotContacts)
+        if (pivotStage)
             GUILayout.Label($"뒷면 접촉 {(Rig.BucketRearGrounded ? "●" : "○")}   날 접촉 {(Rig.BucketTeethGrounded ? "●" : "○")}   뒷면 단독 지지 {(Rig.BucketRearOnlySupported ? "●" : "○")}");
         GUILayout.EndArea();
     }

@@ -209,7 +209,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         if (episode.NeedsScoop)
         {
             // The frozen scoop executes the same actuator commands as in its own stage.
-            ApplyPrimitive(children["scoop"].BestAction(observations));
+            ApplyPrimitive(children["scoop"].BestAction(observations), "scoop");
             return;
         }
         bool manager = skill == "move";
@@ -227,7 +227,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
             }
             if (!manager)
             {
-                ApplyPrimitive(action);
+                ApplyPrimitive(action, skill);
                 return;
             }
             if (action == 1 && selectedSkill != action)
@@ -239,13 +239,13 @@ public sealed class WorksitePpoWorker : MonoBehaviour
             decisionIn = ManagerPeriod;
         }
         string child = selectedSkill == 0 ? "drive" : "pivot";
-        ApplyPrimitive(children[child].BestAction(observations));
+        ApplyPrimitive(children[child].BestAction(observations), child);
     }
 
-    void ApplyPrimitive(int action)
+    void ApplyPrimitive(int action, string skill)
     {
         WorksiteJob.DecodePrimitive(action, out int track, out int joint);
-        episode.Apply(track, joint);
+        episode.Apply(track, joint, pivotOption: skill == "pivot");
     }
 
     void Finish()

@@ -15,7 +15,6 @@ public sealed partial class WorksiteStageEpisode
     BucketPivotArea Rig => site.Rig;
     float settleTime, elapsed, held, initialCut;
     Vector3 startPosition;
-    int drive;
     public bool Settling { get; private set; } = true;
     public bool NeedsScoop { get; private set; }
     public bool Success { get; private set; }
@@ -66,13 +65,10 @@ public sealed partial class WorksiteStageEpisode
     // Start the pivot expert's angular reference at the handoff, keeping the entire physical state.
     public void BeginPivotOption() => site.ResetPivotReference();
 
-    public void Observe(float[] destination) => site.Observe(destination, drive, Mathf.Clamp01(1f - elapsed / duration));
+    public void Observe(float[] destination) => site.Observe(destination, site.AppliedDrive, Mathf.Clamp01(1f - elapsed / duration));
 
-    public void Apply(int driveAction, int jointAction)
-    {
-        site.SetCommand(driveAction, jointAction);
-        drive = driveAction;
-    }
+    public void Apply(int driveAction, int jointAction, bool pivotOption = false)
+        => site.SetCommand(driveAction, jointAction, pivotOption);
 
     // Costs and gains are measured after the physics step. Warm-up and settle steps produce no training reward.
     public float Tick(float dt, bool actionBoundary = true)
@@ -104,6 +100,12 @@ public sealed partial class WorksiteStageEpisode
         metrics.distance_m = BoxDistance(Rig.Chassis.position, Map.DigZone);
         metrics.bearing_error_deg = Mathf.Abs(BearingError());
         bool wasSetup = NeedsScoop;
+        float sideTiltPenalty = 0f;
+        if (stage == "pivot")
+        {
+            sideTiltPenalty = PivotSideTiltPenalty(Rig.SideTiltDegrees, dt);
+            metrics.pivot_side_tilt_penalty += sideTiltPenalty;
+        }
         var pos = Rig.Chassis.position - Map.transform.position;
         if (!float.IsFinite(pos.sqrMagnitude) || Mathf.Abs(pos.x) > 14f || Mathf.Abs(pos.z) > 14f ||
             pos.y < -1f || Rig.Chassis.transform.up.y < .60f)
@@ -111,14 +113,14 @@ public sealed partial class WorksiteStageEpisode
             End = wasSetup ? "setup_unstable" : "unstable";
             metrics.phase_score = 0f;
             Apply(StraightDriveTraining.Brake, BucketPivotArea.Hold);
-            return 0f;
+            return -sideTiltPenalty;
         }
         float reward;
         switch (stage)
         {
             case "drive": reward = DriveReward(dt); break;
             case "move": reward = MoveReward(dt); break;
-            case "pivot": reward = PivotReward(dt); break;
+            case "pivot": reward = PivotReward(dt) - sideTiltPenalty; break;
             default:
                 float payload = Map.Soil.TrainingPayloadM3(out double sourceM3);
                 metrics.payload_a_m3 = (float)sourceM3;
@@ -137,7 +139,7 @@ public sealed partial class WorksiteStageEpisode
     // 1-2와 3-1은 동일한 실제 정차 판정을 쓴다.
     bool ParkedForHold(float dt)
     {
-        bool parked = metrics.distance_m <= ParkDistance && drive == StraightDriveTraining.Brake &&
+        bool parked = metrics.distance_m <= ParkDistance && site.AppliedDrive == StraightDriveTraining.Brake &&
             Vector3.ProjectOnPlane(Rig.Chassis.linearVelocity, Vector3.up).magnitude <= .10f &&
             Mathf.Abs(Rig.Chassis.angularVelocity.y * Mathf.Rad2Deg) <= 3f && Rig.GroundedCount >= 4;
         held = parked ? held + dt : 0f;

@@ -96,7 +96,7 @@ public static class WorksiteA3CTrainer
             int lastToAssign = checked(lastAssigned + cfg.episodes);
             WorksiteTrainer.AtomicText(Path.Combine(cfg.outputRoot, "settings.json"), JsonUtility.ToJson(cfg, true));
             using var episodes = NewCsv(cfg.outputRoot, "episodes.csv",
-                "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg,pivot_rear_contact,pivot_edge_contacts,pivot_rear_contact_reward,pivot_edge_penalty,assignment,worker,updates,wall_s");
+                "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg,pivot_rear_contact,pivot_edge_contacts,pivot_rear_contact_reward,pivot_edge_penalty,assignment,worker,updates,wall_s,pivot_side_tilt_penalty");
             using var updates = NewCsv(cfg.outputRoot, "updates.csv",
                 "update,worker,assignment,chunk,behavior_version,staleness,steps,terminal,completed_before,wall_s");
             Snapshot(cfg, model, status);
@@ -300,7 +300,7 @@ public static class WorksiteA3CTrainer
             throw new InvalidDataException("Invalid terminal phase score.");
         string end = "\"" + chunk.end.Replace("\"", "\"\"") + "\"";
         writer.WriteLine(FormattableString.Invariant(
-            $"{status.completed},{chunk.totalReward:R},{(chunk.success ? 1 : 0)},{end},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},2,turn,{m.phase_score:R},2-2,{actor.job.seed},{m.initial_distance_m:R},{m.initial_bearing_deg:R},{(m.pivot_rear_contact ? 1 : 0)},{m.pivot_edge_contacts},{m.pivot_rear_contact_reward:R},{m.pivot_edge_penalty:R},{actor.job.episode},{actor.id},{status.updates},{wallSeconds:F3}"));
+            $"{status.completed},{chunk.totalReward:R},{(chunk.success ? 1 : 0)},{end},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},2,turn,{m.phase_score:R},2-2,{actor.job.seed},{m.initial_distance_m:R},{m.initial_bearing_deg:R},{(m.pivot_rear_contact ? 1 : 0)},{m.pivot_edge_contacts},{m.pivot_rear_contact_reward:R},{m.pivot_edge_penalty:R},{actor.job.episode},{actor.id},{status.updates},{wallSeconds:F3},{m.pivot_side_tilt_penalty:R}"));
     }
 
     static void WriteStatus(Settings cfg, Status status) =>

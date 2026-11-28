@@ -55,7 +55,7 @@ public sealed class WorksiteRolloutMetrics
     public float distance_m, bearing_error_deg, payload_a_m3, deposited_a_m3, cut_m3, peak_lift_m, start_dump_load_m3, elapsed_s;
     public bool pivot_rear_contact;
     public int pivot_edge_contacts;
-    public float pivot_rear_contact_reward, pivot_edge_penalty;
+    public float pivot_rear_contact_reward, pivot_edge_penalty, pivot_side_tilt_penalty;
     public float scoop_aim_progress_reward, scoop_aim_worsening_penalty;
     public float phase_score;
 }

@@ -3,15 +3,26 @@ using UnityEngine;
 public sealed partial class WorksiteStageEpisode
 {
     const float TeethReleaseSeconds = .2f;
+    const float SideTiltStartDegrees = 10f, SideTiltFullDegrees = 30f;
+    const float SideTiltMaxPenaltyPerSecond = 1f;
     float initialBearing, lastHeading, supportedTurn, restingFrontHeight, rearStartHeight;
     float teethClearSeconds = TeethReleaseSeconds;
     bool rearSupportedPreviously;
+
+    internal static float PivotSideTiltPenalty(float tiltDegrees, float dt)
+    {
+        if (!float.IsFinite(tiltDegrees)) return 0f;
+        float fraction = Mathf.InverseLerp(SideTiltStartDegrees, SideTiltFullDegrees, Mathf.Abs(tiltDegrees));
+        return fraction * SideTiltMaxPenaltyPerSecond * dt;
+    }
 
     float PivotReward(float dt)
     {
         bool teeth = Rig.BucketTeethGrounded;
         bool rearTouch = Rig.BucketRearGrounded && !teeth;
+        float contactReward = rearTouch && !metrics.pivot_rear_contact && phase <= 2 ? 1f : 0f;
         metrics.pivot_rear_contact |= rearTouch;
+        metrics.pivot_rear_contact_reward += contactReward;
         if (teeth)
         {
             if (teethClearSeconds + .0001f >= TeethReleaseSeconds)
@@ -35,10 +46,8 @@ public sealed partial class WorksiteStageEpisode
 
         if (phase == 1)
         {
-            if (!rearTouch) return 0f;
-            metrics.pivot_rear_contact_reward = 1f;
-            Complete("rear_contact");
-            return 1f;
+            if (rearTouch) Complete("rear_contact");
+            return contactReward;
         }
         // Both ends of a credited rotation interval must have rear-only ground support.
         float previousError = Mathf.Abs(Mathf.DeltaAngle(lastHeading, site.PivotGoalYaw));
@@ -53,7 +62,7 @@ public sealed partial class WorksiteStageEpisode
         {
             metrics.phase_score = supportedTurn / scale;
             if (turnedOnRear) Complete("turned_to_target");
-            return reward;
+            return contactReward + reward;
         }
         // 2-3 착지·정지. 목표 방향에 맞춘 차체가 접지 후 안정된 상태를 유지하면 성공한다.
         bool aligned = turnedOnRear && PivotLanded(Rig, startPosition);

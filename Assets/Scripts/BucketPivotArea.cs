@@ -11,6 +11,7 @@ public sealed class BucketPivotArea : MonoBehaviour
                      BucketPlus = 5, BucketMinus = 6, SwingPositive = 7, SwingNegative = 8;
     public const float StartBoom = -27f, PressLimit = 7f;
     public const float BoomRate = 14f, ArmRate = 12f, BucketRate = 14f, SwingRate = 7f;
+    internal const float SwingStopSpeed = 1f; // degrees per second
     static readonly float[] InitialAngles = { StartBoom, 95f, 65f, 0f };
     static readonly float[] MinimumTargets = { -46f, 80f, 50f };
     static readonly float[] MaximumTargets = { PressLimit, 110f, 80f };
@@ -25,6 +26,9 @@ public sealed class BucketPivotArea : MonoBehaviour
     public bool BucketTeethGrounded => (floorFaces & FloorFace.Teeth) != 0;
     public bool BucketRearOnlySupported => floorFaces == (FloorFace.Rear | FloorFace.UpwardLoad);
     public float Heading => Mathf.Atan2(Chassis.transform.forward.x, Chassis.transform.forward.z) * Mathf.Rad2Deg;
+    // Left and right wheel mounts on each axle are at the same height in chassis space.
+    // The world-space axle's vertical component equals the wheel height difference / axle width.
+    public float SideTiltDegrees => Mathf.Asin(Mathf.Clamp01(Mathf.Abs(Chassis.transform.right.y))) * Mathf.Rad2Deg;
     public float FrontClearance => .5f * (WheelClearance(wheels[4]) + WheelClearance(wheels[5]));
     public float FrontTrackHeight => .5f * (wheels[4].transform.position.y + wheels[5].transform.position.y);
     public float SwingCommand => joints[3].xDrive.targetVelocity / SwingRate;
@@ -155,12 +159,12 @@ public sealed class BucketPivotArea : MonoBehaviour
             joints[i].xDrive = drive;
         }
         float speed = action == SwingPositive ? SwingRate : action == SwingNegative ? -SwingRate : 0f;
-        SetSwingSpeed(speed);
+        SetSwingSpeed(speed, allowBrakeRelease: true);
     }
 
     // Digging uses A's joint/action order. Pivot policies retain the distinct IDs in Act().
     // Only swing uses a velocity target; neutral captures the physical angle once.
-    public void ApplyWorksiteCommand(int driveAction, int jointAction, float dt)
+    public void ApplyWorksiteCommand(int driveAction, int jointAction, float dt, bool allowBrakeRelease = true)
     {
         if (!soilMap) throw new InvalidOperationException("Worksite controls require a soil map.");
         if ((uint)jointAction >= ActionCount) throw new ArgumentOutOfRangeException(nameof(jointAction));
@@ -188,11 +192,14 @@ public sealed class BucketPivotArea : MonoBehaviour
             drive.target = Mathf.Clamp(drive.target + direction * 32f * dt, drive.lowerLimit, drive.upperLimit);
             joint.xDrive = drive;
         }
-        SetSwingSpeed(jointAction == 7 ? -SwingRate : jointAction == 8 ? SwingRate : 0f);
+        // Slewing the upper body is always possible. Only a ground-supported bucket back
+        // can release the parked tracks for a worksite pivot. Recheck after every physics step.
+        SetSwingSpeed(jointAction == 7 ? -SwingRate : jointAction == 8 ? SwingRate : 0f,
+            allowBrakeRelease: allowBrakeRelease && BucketRearOnlySupported);
         tracks.SetDriveTarget(speed, 0f);
     }
 
-    void SetSwingSpeed(float speed)
+    void SetSwingSpeed(float speed, bool allowBrakeRelease)
     {
         var slew = joints[3].xDrive;
         if (slew.targetVelocity != speed)
@@ -202,7 +209,8 @@ public sealed class BucketPivotArea : MonoBehaviour
             slew.targetVelocity = speed;
             joints[3].xDrive = slew;
         }
-        tracks.ReleaseParkingBrake = speed != 0f || (tracks.ReleaseParkingBrake && Mathf.Abs(JointVelocity(3)) > 1f);
+        tracks.ReleaseParkingBrake = allowBrakeRelease &&
+            (speed != 0f || (tracks.ReleaseParkingBrake && Mathf.Abs(JointVelocity(3)) > SwingStopSpeed));
     }
 
     void OnCollisionEnter(Collision collision) => ReadFloorContacts(collision);
