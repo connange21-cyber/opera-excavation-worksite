@@ -30,7 +30,6 @@ public sealed partial class WorksiteStageEpisode
     {
         this.site = site ? site : throw new ArgumentNullException(nameof(site));
         if (!(seconds > 0) || !float.IsFinite(seconds)) throw new ArgumentOutOfRangeException(nameof(seconds));
-        bool navigation = stage == "drive" || stage == "pivot" || stage == "move";
         if (stage != "combined")
         {
             var names = WorksiteJob.PhaseNames(stage);
@@ -43,7 +42,7 @@ public sealed partial class WorksiteStageEpisode
         this.stage = stage;
         duration = seconds;
         NeedsScoop = stage == "dump";
-        site.BeginStage(seed, navigation, stage == "drive");
+        site.BeginStage(seed, stage, this.phase);
     }
 
     // Stage 5 hands the same soil, vehicle and 158 observations to the next frozen skill.
@@ -52,23 +51,31 @@ public sealed partial class WorksiteStageEpisode
     {
         if (stage != "combined" || (skill != "move" && skill != "scoop" && skill != "dump"))
             throw new InvalidOperationException("Combined skill must be move, scoop or dump.");
-        if (skill != CombinedSkill) Apply(StraightDriveTraining.Brake, BucketPivotArea.Hold);
+        if (skill == "scoop") TargetZone(Map.DigZone);
+        if (skill == "dump") TargetZone(Map.FillZone);
         CombinedSkill = skill;
     }
+
+    void TargetZone(Bounds zone)
+    {
+        var center = zone.center;
+        center.y = Map.SurfaceY(center);
+        site.SetTravelTarget(center);
+    }
+
+    // Start the pivot expert's angular reference at the handoff, keeping the entire physical state.
+    public void BeginPivotOption() => site.ResetPivotReference();
 
     public void Observe(float[] destination) => site.Observe(destination, drive, Mathf.Clamp01(1f - elapsed / duration));
 
     public void Apply(int driveAction, int jointAction)
     {
-        if (stage == "drive" && jointAction != BucketPivotArea.Hold ||
-            (stage == "pivot" || stage == "scoop" || stage == "dump") && driveAction != StraightDriveTraining.Brake)
-            throw new ArgumentException("Command is outside this stage's action space.");
-        drive = driveAction;
         site.SetCommand(driveAction, jointAction);
+        drive = driveAction;
     }
 
     // Costs and gains are measured after the physics step. Warm-up and settle steps produce no training reward.
-    public float Tick(float dt)
+    public float Tick(float dt, bool actionBoundary = true)
     {
         if (Done) return 0f;
         if (!(dt > 0f) || !float.IsFinite(dt)) throw new ArgumentOutOfRangeException(nameof(dt));
@@ -82,6 +89,8 @@ public sealed partial class WorksiteStageEpisode
             startDistance = prevDistance = BoxDistance(startPosition, Map.DigZone);
             prevTipDistance = BoxDistance(Map.Tip.position, Map.DigZone);
             initialBearing = BearingError();
+            metrics.initial_distance_m = startDistance; // Horizontal distance to the A footprint.
+            metrics.initial_bearing_deg = initialBearing; // Signed bearing to its center at the settled pose.
             lastHeading = Rig.Heading;
             restingClearance = Rig.FrontClearance;
             initialAim = bestAim = BucketAim();
@@ -116,7 +125,7 @@ public sealed partial class WorksiteStageEpisode
                 metrics.cut_m3 = (float)Map.Soil.TerrainCutVolume - initialCut;
                 metrics.deposited_a_m3 = (float)Map.Soil.TrainingRetainedCutSourceM3;
                 if (stage == "combined") reward = 0f;
-                else if (stage == "scoop" || NeedsScoop) reward = ScoopReward(dt, payload);
+                else if (stage == "scoop" || NeedsScoop) reward = ScoopReward(dt, payload, actionBoundary);
                 else reward = DumpReward();
                 break;
         }
@@ -139,6 +148,8 @@ public sealed partial class WorksiteStageEpisode
 
     float BearingError()
     {
+        // In the pivot task, translating the chassis cannot earn heading progress.
+        if (stage == "pivot") return Mathf.DeltaAngle(Rig.Heading, site.PivotGoalYaw);
         var delta = site.TravelTarget - Rig.Chassis.position;
         return Mathf.DeltaAngle(Rig.Heading, Mathf.Atan2(delta.x, delta.z) * Mathf.Rad2Deg);
     }

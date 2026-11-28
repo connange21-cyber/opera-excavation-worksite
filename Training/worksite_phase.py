@@ -6,6 +6,7 @@ import struct
 import subprocess
 
 
+WORKSITE_VERSION = 3
 STAGES = ("drive", "pivot", "move", "scoop", "dump")
 STEP_GROUP = dict(zip(STAGES, ("1", "2", "3", "4A", "4B")))
 FINAL_PHASE = dict(zip(STAGES, (2, 3, 1, 5, 2)))
@@ -20,13 +21,14 @@ def passed_checkpoint(project, stage, phase):
         number = int(history.parent.name.partition("-")[2])
         info = json.loads(history.read_text(encoding="utf-8-sig"))
         passed = info.get("phasePassedAt") or []
-        if info.get("stage") != stage or len(passed) < phase or passed[phase - 1] != number:
+        if (info.get("worksiteVersion") != WORKSITE_VERSION or info.get("stage") != stage
+                or len(passed) < phase or passed[phase - 1] != number):
             continue
         policy = history.with_name("policy.bin")
         if policy.is_file() and history.with_name("episodes.csv").is_file():
             return policy
     raise FileNotFoundError(
-        f"{STEP_GROUP[stage]}-{phase} 통과 체크포인트가 없습니다. 이전 단계를 실행하거나 "
+        f"version3 {STEP_GROUP[stage]}-{phase} 통과 체크포인트가 없습니다. 이전 단계를 실행하거나 "
         f"설정 셀에 직접 policy.bin 경로를 지정하세요.\n검색 폴더  {runs}"
     )
 
@@ -35,14 +37,16 @@ def checkpoint_info(project, value, stage):
     path = (project / Path(value).expanduser()).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"{stage} 체크포인트를 찾을 수 없습니다.\n{path}")
-    # DigOnlyPpoPolicy.Save writes the skill signature, input count, and cumulative episode first.
+    # V3 move also has a new signature: the two options now delegate to 27-command experts.
     with path.open("rb") as source:
-        header = source.read(12)
-    if len(header) == 12:
-        signature, inputs, episode = struct.unpack("<iii", header)
-        if signature == 0x31535740 + STAGES.index(stage) and inputs == 158 and episode >= 0:
+        header = source.read(24)
+    if len(header) == 24:
+        signature, inputs, episode, actions = struct.unpack("<iii8xi", header)
+        expected_actions = 2 if stage == "move" else 27
+        if (signature == 0x33535740 + STAGES.index(stage) and inputs == 158
+                and episode >= 0 and actions == expected_actions):
             return path, episode
-    raise ValueError(f"통합 작업장의 {stage} 정책 파일인지 확인하세요.\n{path}")
+    raise ValueError(f"version3 통합 작업장의 {stage} 체크포인트를 선택하세요.\n{path}")
 
 
 def prepare_phase(project, stage, phase, *, episodes, resume_from=None, drive=None,
@@ -63,7 +67,7 @@ def prepare_phase(project, stage, phase, *, episodes, resume_from=None, drive=No
         command.append("-Rebuild")
     starting_episode = 0
     source_manifest = {}
-    print(f"선택한 학습  {STEP_GROUP[stage]}-{phase} ({stage})")
+    print(f"version3 | 선택한 학습  {STEP_GROUP[stage]}-{phase} ({stage})")
     if resume_from == "previous":
         if phase == 1:
             raise ValueError("첫 항목은 RESUME_FROM=None 또는 기존 가중치 경로로 시작하세요.")
@@ -93,7 +97,8 @@ def prepare_phase(project, stage, phase, *, episodes, resume_from=None, drive=No
         command.extend(["-" + child.capitalize(), str(child_path)])
         print(f"고정 {child} 정책  {child_path}  (누적 {child_episode:,}회)")
     print(f"학습 회차  {starting_episode + 1:,}~{episodes:,} | 워커 {workers} | 배속 {time_scale}배")
-    print(f"평가  매 {eval_every}회 및 상한에서 {eval_episodes}판 | 선택 항목 평균 80% 통과 또는 상한에서 종료")
+    metric = "차체 도달 성공률" if (stage, phase) == ("drive", 1) else "선택 항목 평균 달성도"
+    print(f"평가  매 {eval_every}회 및 상한에서 {eval_episodes}판 | {metric} 80% 이상에서 통과")
     return command
 
 

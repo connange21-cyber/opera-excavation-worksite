@@ -344,9 +344,11 @@ public sealed class BucketPivotTraining : MonoBehaviour
     internal sealed class WorksitePivotObservations
     {
         readonly Trial state = new();
+        float referenceYaw;
 
         public void Begin(BucketPivotArea rig, float heading, Vector3? actualGoal = null)
         {
+            referenceYaw = heading;
             state.Rig = rig;
             state.Time = state.TurnOnBucket = state.FinalTurn = state.Hold = 0;
             state.WasSupported = false;
@@ -354,8 +356,8 @@ public sealed class BucketPivotTraining : MonoBehaviour
             if (actualGoal.HasValue)
             {
                 state.Goal = actualGoal.Value;
-                state.SignedError = AngleError(rig.Chassis.position, rig.Heading, state.Goal);
             }
+            state.SignedError = Mathf.DeltaAngle(rig.Heading, referenceYaw);
         }
 
         public void Tick(float dt)
@@ -363,7 +365,8 @@ public sealed class BucketPivotTraining : MonoBehaviour
             var rig = state.Rig;
             var body = rig.Chassis;
             state.Time += dt;
-            state.SignedError = AngleError(body.position, rig.Heading, state.Goal);
+            // Target distance stays live. Track translation cannot count as a change in chassis orientation.
+            state.SignedError = Mathf.DeltaAngle(rig.Heading, referenceYaw);
             bool supported = rig.FrontRaised && rig.BucketGrounded;
             if (supported && state.WasSupported)
                 state.TurnOnBucket += Mathf.DeltaAngle(state.LastHeading, rig.Heading);

@@ -30,6 +30,8 @@ public static class WorksiteTrainer
     {
         public string stage, parentCheckpoint, requestedCheckpoint, drive, pivot, move, scoop, dump;
         public int startingEpisode, observationCount = WorksiteJob.Inputs;
+        public int worksiteVersion = 3, actionCount;
+        public float primitiveDecisionSeconds = WorksiteJob.PrimitiveDecisionSeconds;
         public int phase;
         public string phaseName, stepId;
         // One cumulative policy episode per mastered reward component (zero = not yet mastered).
@@ -130,6 +132,7 @@ public static class WorksiteTrainer
                 committed = model.Episodes;
                 string[] phases = WorksiteJob.PhaseNames(stage);
                 info = new RunInfo { stage = stage, parentCheckpoint = resume, requestedCheckpoint = requested, startingEpisode = committed, settings = settings,
+                    actionCount = WorksiteJob.Actions(stage),
                     phasePassedAt = resume.Length > 0 ? prior.phasePassedAt : null,
                     drive = sources[0], pivot = sources[1], move = sources[2], scoop = sources[3], dump = sources[4] };
                 RestorePhase(info, stage, committed, settings.phase);
@@ -146,8 +149,8 @@ public static class WorksiteTrainer
                 string csv = Path.Combine(directory, "episodes.csv");
                 Debug.Log($"WORKSITE CSV {csv}");
                 using var episodes = NewCsv(csv,
-                    "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id");
-                using var evaluations = NewCsv(Path.Combine(directory, "evaluations.csv"), "episode,successes,trials,success_rate,passed,phase,phase_name,mean_phase_score,step_id");
+                    "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg");
+                using var evaluations = NewCsv(Path.Combine(directory, "evaluations.csv"), "episode,successes,trials,success_rate,passed,phase,phase_name,mean_phase_score,step_id,gate_metric");
                 bool paused = false;
                 while (committed < settings.episodes && !passed)
                 {
@@ -158,7 +161,11 @@ public static class WorksiteTrainer
                     var results = pool.Collect(settings, info, checkpoint, committed, count, false);
                     var trajectories = results.Select(r => r.steps).ToList();
                     model.Train(trajectories, count);
-                    for (int j = 0; j < count; j++) LogEpisode(episodes, committed + j + 1, results[j], info);
+                    for (int j = 0; j < count; j++)
+                    {
+                        int episode = committed + j + 1;
+                        LogEpisode(episodes, episode, results[j], info, Seed(settings.seed, i, episode, false));
+                    }
                     episodes.Flush();
                     model.Save(checkpoint);
                     committed = model.Episodes;
@@ -169,12 +176,14 @@ public static class WorksiteTrainer
                         var tests = pool.Collect(settings, info, checkpoint, committed, settings.evalEpisodes, true);
                         int successes = tests.Count(r => r.success);
                         double score = tests.Average(r => (double)r.metrics.phase_score);
-                        // Physical ratios are measured as floats (e.g. 60 L / 75 L may round just below .80).
-                        promoted = score >= .80 - 1e-7;
+                        // For 1-1, a near miss earns shaping reward but never counts as an arrival.
+                        bool requireArrival = stage == "drive" && info.phase == 1;
+                        string gateMetric = requireArrival ? "success_rate" : "mean_phase_score";
+                        promoted = requireArrival ? successes * 5L >= tests.Length * 4L : score >= .80 - 1e-7;
                         evaluations.WriteLine(FormattableString.Invariant(
-                            $"{committed},{successes},{tests.Length},{(double)successes / tests.Length:R},{(promoted ? 1 : 0)},{info.phase},{info.phaseName},{score:R},{info.stepId}"));
+                            $"{committed},{successes},{tests.Length},{(double)successes / tests.Length:R},{(promoted ? 1 : 0)},{info.phase},{info.phaseName},{score:R},{info.stepId},{gateMetric}"));
                         evaluations.Flush();
-                        Debug.Log($"WORKSITE EVAL {info.stepId} {stage}/{info.phaseName} episode={committed} mean_score={score:P1} successes={successes}/{tests.Length} passed={promoted}");
+                        Debug.Log($"WORKSITE EVAL {info.stepId} {stage}/{info.phaseName} episode={committed} mean_score={score:P1} successes={successes}/{tests.Length} gate={gateMetric} passed={promoted}");
                         if (promoted)
                         {
                             info.phasePassedAt[info.phase - 1] = committed;
@@ -216,7 +225,7 @@ public static class WorksiteTrainer
     static void RestorePhase(RunInfo info, string stage, int cutoff, int selection)
     {
         string[] phases = WorksiteJob.PhaseNames(stage);
-        info.phasePassedAt ??= new int[phases.Length]; // v2 checkpoints retain weights and start at the first component.
+        info.phasePassedAt ??= new int[phases.Length]; // Without recorded phase history, start at the first component.
         if (info.phasePassedAt.Length != phases.Length)
             throw new InvalidDataException($"Unexpected curriculum for {stage} in checkpoint run.json.");
         int previous = 0;
@@ -284,12 +293,12 @@ public static class WorksiteTrainer
         return stream;
     }
 
-    static void LogEpisode(StreamWriter writer, int episode, WorksiteRollout r, RunInfo info)
+    static void LogEpisode(StreamWriter writer, int episode, WorksiteRollout r, RunInfo info, int layoutSeed)
     {
         var m = r.metrics;
         string reason = "\"" + r.end.Replace("\"", "\"\"") + "\"";
         writer.WriteLine(FormattableString.Invariant(
-            $"{episode},{r.totalReward:R},{(r.success ? 1 : 0)},{reason},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},{info.phase},{info.phaseName},{m.phase_score:R},{info.stepId}"));
+            $"{episode},{r.totalReward:R},{(r.success ? 1 : 0)},{reason},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},{info.phase},{info.phaseName},{m.phase_score:R},{info.stepId},{layoutSeed},{m.initial_distance_m:R},{m.initial_bearing_deg:R}"));
     }
 
     static string Snapshot(string directory, int episode)

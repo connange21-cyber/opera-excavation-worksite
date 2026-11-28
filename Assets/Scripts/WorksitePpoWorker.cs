@@ -11,7 +11,7 @@ using Debug = UnityEngine.Debug;
 [DefaultExecutionOrder(-1100)]
 public sealed class WorksitePpoWorker : MonoBehaviour
 {
-    const float JointPeriod = .4f, ManagerPeriod = 1f;
+    const float ManagerPeriod = 1f;
     readonly float[] observations = new float[ExcavationWorksite.ObservationCount];
     readonly List<DigOnlyPpoPolicy.Step> trajectory = new();
     readonly Dictionary<string, DigOnlyPpoPolicy> children = new();
@@ -109,6 +109,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         job = settings;
         trajectory.Clear();
         lastChoice = null;
+        selectedSkill = -1;
         totalReward = decisionIn = primitiveIn = 0;
         simulatedStep = creditLastTick = false;
         Status = combined ? "combined" : settings.stage + " / " + episode.PhaseName;
@@ -131,9 +132,8 @@ public sealed class WorksitePpoWorker : MonoBehaviour
     {
         if (job?.stage != "combined" || (skill != "move" && skill != "scoop" && skill != "dump"))
             throw new InvalidOperationException("Manual skill selection requires the combined stage.");
+        // Apply the requested switch at the next 0.2 s actuator decision.
         combinedSkill = skill;
-        episode.SetCombinedSkill(skill);
-        decisionIn = primitiveIn = 0;
         Status = "combined / " + skill;
     }
 
@@ -149,8 +149,9 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         if (simulatedStep)
         {
             // Only record reward *after* the preceding command has actually affected PhysX.
-            bool wasWarmup = episode.NeedsScoop;
-            float reward = episode.Tick(dt);
+            decisionIn -= dt;
+            primitiveIn -= dt;
+            float reward = episode.Tick(dt, primitiveIn <= .0001f);
             if (creditLastTick)
             {
                 totalReward += reward;
@@ -160,9 +161,6 @@ public sealed class WorksitePpoWorker : MonoBehaviour
                     lastChoice.DurationSeconds += dt;
                 }
             }
-            decisionIn -= dt;
-            primitiveIn -= dt;
-            if (wasWarmup && !episode.NeedsScoop) decisionIn = primitiveIn = 0;
             if (episode.Done) { Finish(); return; }
         }
         simulatedStep = true;
@@ -173,25 +171,26 @@ public sealed class WorksitePpoWorker : MonoBehaviour
             return;
         }
 
-        if (episode.NeedsScoop)
-        {
-            // 4B starts only after a physically successful 4A rollout. No warmup action enters PPO.
-            if (primitiveIn <= .0001f)
-            {
-                episode.Observe(observations);
-                episode.Apply(StraightDriveTraining.Brake, children["scoop"].BestAction(observations));
-                primitiveIn = JointPeriod;
-            }
-            return;
-        }
-
+        // Every expert holds its (track, joint) command for the same number of simulated seconds.
+        if (primitiveIn > .0001f) return;
+        primitiveIn = WorksiteJob.PrimitiveDecisionSeconds;
         bool combined = job.stage == "combined";
         string skill = combined ? combinedSkill : job.stage;
-        bool manager = skill == "move";
-        if (!manager && decisionIn > .0001f) return;
-        if (manager && decisionIn > .0001f && primitiveIn > .0001f) return;
+        if (combined && skill != episode.CombinedSkill)
+        {
+            episode.SetCombinedSkill(skill);
+            decisionIn = 0;
+            selectedSkill = -1;
+        }
         episode.Observe(observations);
-        if (decisionIn <= .0001f)
+        if (episode.NeedsScoop)
+        {
+            // The frozen scoop executes the same actuator commands as in its own stage.
+            ApplyPrimitive(children["scoop"].BestAction(observations));
+            return;
+        }
+        bool manager = skill == "move";
+        if (!manager || decisionIn <= .0001f)
         {
             int action;
             if (combined) action = children[skill].BestAction(observations);
@@ -205,23 +204,25 @@ public sealed class WorksitePpoWorker : MonoBehaviour
             }
             if (!manager)
             {
-                ApplyPrimitive(skill, action);
-                decisionIn = skill == "drive" ? StraightDriveTraining.DecisionSeconds : JointPeriod;
+                ApplyPrimitive(action);
                 return;
+            }
+            if (action == 1 && selectedSkill != action)
+            {
+                episode.BeginPivotOption();
+                episode.Observe(observations);
             }
             selectedSkill = action;
             decisionIn = ManagerPeriod;
-            primitiveIn = 0;
         }
         string child = selectedSkill == 0 ? "drive" : "pivot";
-        ApplyPrimitive(child, children[child].BestAction(observations));
-        primitiveIn = child == "drive" ? StraightDriveTraining.DecisionSeconds : JointPeriod;
+        ApplyPrimitive(children[child].BestAction(observations));
     }
 
-    void ApplyPrimitive(string skill, int action)
+    void ApplyPrimitive(int action)
     {
-        if (skill == "drive") episode.Apply(action, 0);
-        else episode.Apply(StraightDriveTraining.Brake, action);
+        WorksiteJob.DecodePrimitive(action, out int track, out int joint);
+        episode.Apply(track, joint);
     }
 
     void Finish()

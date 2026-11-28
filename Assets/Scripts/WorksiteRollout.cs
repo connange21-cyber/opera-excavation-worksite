@@ -7,7 +7,9 @@ using UnityEngine;
 [Serializable]
 public sealed class WorksiteJob
 {
-    public const int Inputs = 158, MoveIndex = 2;
+    public const int Inputs = ExcavationWorksite.ObservationCount, MoveIndex = 2;
+    public const int PrimitiveActions = StraightDriveTraining.ActionCount * BucketPivotArea.ActionCount;
+    public const float PrimitiveDecisionSeconds = .2f;
     public static readonly string[] Stages = { "drive", "pivot", "move", "scoop", "dump" };
     static readonly string[] StepPrefixes = { "1", "2", "3", "4A", "4B" };
     static readonly string[][] Phases = {
@@ -26,10 +28,15 @@ public sealed class WorksiteJob
         return index;
     }
 
-    public static int Actions(string name) => StageIndex(name) switch
+    public static int Actions(string name) => StageIndex(name) == MoveIndex ? 2 : PrimitiveActions;
+
+    // IDs 0–8 brake, 9–17 advance, 18–26 reverse. The remainder selects the same joint on every skill.
+    public static void DecodePrimitive(int action, out int track, out int joint)
     {
-        0 => 3, MoveIndex => 2, _ => 9
-    };
+        if ((uint)action >= PrimitiveActions) throw new ArgumentOutOfRangeException(nameof(action));
+        track = action / BucketPivotArea.ActionCount;
+        joint = action % BucketPivotArea.ActionCount;
+    }
 
     public static string[] PhaseNames(string stage) => Phases[StageIndex(stage)];
 
@@ -44,6 +51,7 @@ public sealed class WorksiteJob
 [Serializable]
 public sealed class WorksiteRolloutMetrics
 {
+    public float initial_distance_m, initial_bearing_deg;
     public float distance_m, bearing_error_deg, payload_a_m3, deposited_a_m3, cut_m3, peak_lift_m, start_dump_load_m3, elapsed_s;
     public float phase_score;
 }
@@ -52,7 +60,7 @@ public sealed class WorksiteRolloutMetrics
 // results matching its outstanding assignment, then updates after the whole batch arrives.
 public sealed class WorksiteRollout
 {
-    const int Format = 0x32525357;
+    const int Format = 0x33525357;
     public List<DigOnlyPpoPolicy.Step> steps;
     public bool success;
     public string end;

@@ -1,4 +1,4 @@
-# OperaSim 굴착 작업장 초기 설정
+# OperaSim 굴착 작업장 · version3
 
 Unity Hub에서 프로젝트 폴더를 열고 Unity **6000.6.9f1**로 `Assets/Scenes/ExcavationWorksite.unity`를 실행합니다.
 
@@ -10,6 +10,8 @@ Unity Hub에서 프로젝트 폴더를 열고 Unity **6000.6.9f1**로 `Assets/Sc
 
 `ExcavationWorksite`는 통합 PPO 학습 전의 수동 조작 기준 씬입니다. 관측 구현은 `Assets/Scripts/ExcavationWorksite.cs`, 구동 명령은 `Assets/Scripts/BucketPivotArea.cs`에 있습니다.
 
-처음 학습할 때는 [1-1 접근 노트북](Training/drive/1-1_접근.ipynb)을 엽니다. 이후에는 `Training/drive`, `pivot`, `move`, `scoop`, `dump`에서 원하는 번호의 노트북을 실행합니다. 각 번호의 노트북과 보상 코드, 80% 통과 기준, 체크포인트 재개 방법은 [단계별 학습 목록](Worksite-PPO.md#원하는-번호로-학습하기)에 정리했습니다.
+학습에서는 `drive·pivot·scoop·dump`가 각각 0.2초마다 같은 158개 관측으로 궤도·관절 조합 27개 중 하나를 결정합니다. 이동 상위 정책은 1초마다 하위 정책을 선택합니다. Unity의 **Tools > OperaSim > Worksite PPO > Preview policies**에서 단계와 시드를 골라 **맵만 보기 · 수동 조작**으로 먼저 확인할 수 있습니다.
+
+처음에는 version3 프로젝트의 [1-1 접근 노트북](Training/drive/1-1_접근.ipynb)을 엽니다. [단계별 목록](Worksite-PPO.md#원하는-번호로-학습하기)에 13개 노트북과 보상 코드, 각 단계의 맵, 저장·시연 방법이 있습니다. 1-1은 앞뒤 목표에 대한 도달 성공률 80%, 1-2는 전 방향 목표에 대한 정차 성공률 80%에서 통과합니다.
 
 이 프로젝트는 [PWRI OperaSim-PhysX](https://github.com/pwri-opera/OperaSim-PhysX)에서 시작했습니다. upstream 기준 커밋은 `79fea2a6563d65c92454db74f6f81b55f2c3f0ff`입니다. 라이선스는 `LICENSE`를 참고하세요.

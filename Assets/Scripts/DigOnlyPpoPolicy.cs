@@ -12,7 +12,7 @@ public sealed class DigOnlyPpoPolicy
     const int BucketPivotMagic = 0x31564950; // PIV1, including the pivot action-space size
     const int GroundNavigationMagic = 0x3156414E; // NAV1
     const int PivotDriveManagerMagic = 0x3152474D; // MGR1 (38 inputs, drive/pivot)
-    const int WorksiteMagic = 0x31535740; // A distinct checkpoint signature per worksite skill.
+    const int WorksiteMagic = 0x33535740; // v3 has a distinct signature even for the two-option manager.
     readonly int inputs, stride, outputStart, outputCount, actionCount, checkpointMagic;
     readonly float[] weights, gradient, first, second;
     readonly float[] hidden = new float[Hidden], probabilities;
@@ -302,7 +302,7 @@ public sealed class DigOnlyPpoPolicy
         long expectedLength = (hasActionCount ? 6L : 5L) * sizeof(int) + 3L * sizeof(float) * policy.weights.Length;
         if (reader.BaseStream.Length != expectedLength || reader.ReadInt32() != expectedMagic ||
             reader.ReadInt32() != observationCount)
-            throw new InvalidDataException(policy.IsWorksite ? $"Expected worksite stage '{WorksiteJob.Stages[expectedMagic - WorksiteMagic]}', {observationCount} inputs."
+            throw new InvalidDataException(policy.IsWorksite ? $"Expected a version3 '{WorksiteJob.Stages[expectedMagic - WorksiteMagic]}' checkpoint with {observationCount} inputs and {actionCount} actions."
                 : expectedMagic == PivotDriveManagerMagic ? "Expected a drive/pivot manager PPO checkpoint (MGR1)."
                 : expectedMagic == GroundNavigationMagic ? "Expected a unified navigation PPO checkpoint (NAV1)."
                 : expectedMagic == BucketPivotMagic ? "Incompatible bucket-pivot PPO checkpoint." : "Incompatible PPO checkpoint.");

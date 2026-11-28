@@ -6,7 +6,7 @@ public sealed partial class WorksiteStageEpisode
     float lastCut, lastLoad, lastLift, initialAim, bestAim, minimumLoadedTipY;
     bool alignmentFinished;
 
-    float ScoopReward(float dt, float totalPayload)
+    float ScoopReward(float dt, float totalPayload, bool actionBoundary)
     {
         // A 4B worker always runs the entire learned scoop to prepare a real load.
         int scoopPhase = NeedsScoop ? WorksiteJob.PhaseNames("scoop").Length : phase;
@@ -82,11 +82,13 @@ public sealed partial class WorksiteStageEpisode
         if (NeedsScoop)
         {
             // Start 4B at the actual loaded 4A pose. Provenance and terrain continue uninterrupted.
+            if (!actionBoundary) return reward;
             NeedsScoop = false;
             elapsed = held = 0f;
             sourceAtDumpStart = metrics.start_dump_load_m3 = metrics.payload_a_m3;
             retainedAtStart = metrics.deposited_a_m3;
             priorDelivery = 0f;
+            TargetZone(Map.FillZone);
             return 0f;
         }
         Complete("loaded_and_lifted");

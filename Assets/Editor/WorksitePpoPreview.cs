@@ -18,17 +18,17 @@ public sealed class WorksitePpoPreview : EditorWindow
             labels[i] = WorksiteJob.StepId(stage, i + 1) + "  " + names[i];
         return labels;
     });
-    const string Pending = "OperaSim.WorksitePreview.Pending";
-    [SerializeField] int mode = 5;
-    [SerializeField] int phaseIndex = -1;
+    const string Pending = "OperaSim.WorksitePreview.V3.Pending";
+    const string MapOnly = "OperaSim.WorksitePreview.V3.MapOnly";
+    [SerializeField] int mode, phaseIndex;
     [SerializeField] string[] checkpoints = new string[5];
     [SerializeField] int seed = 42;
-    [SerializeField] float seconds = 120, speed = 1;
+    [SerializeField] float seconds = 60, speed = 1;
     WorksitePpoWorker runner;
-    string error;
+    string error, mapStatus;
 
     [MenuItem("Tools/OperaSim/Worksite PPO/Preview policies")]
-    public static void Open() => GetWindow<WorksitePpoPreview>("Worksite PPO");
+    public static void Open() => GetWindow<WorksitePpoPreview>("Worksite PPO v3");
 
     bool Required(int index) => mode == 5 || mode == index ||
         (mode == WorksiteJob.MoveIndex && index < 2) || (mode == 4 && index == 3);
@@ -39,11 +39,11 @@ public sealed class WorksitePpoPreview : EditorWindow
         using (new EditorGUI.DisabledScope(playing))
         {
             int selected = EditorGUILayout.Popup("단계", mode, Modes);
-            if (selected != mode) { mode = selected; phaseIndex = -1; }
+            if (selected != mode) { mode = selected; phaseIndex = 0; }
             if (mode < WorksiteJob.Stages.Length)
             {
                 var phases = PhaseLabels[mode];
-                if (phaseIndex < 0 || phaseIndex >= phases.Length) phaseIndex = phases.Length - 1;
+                if (phaseIndex < 0 || phaseIndex >= phases.Length) phaseIndex = 0;
                 phaseIndex = EditorGUILayout.Popup("시연할 보상 단계", phaseIndex, phases);
             }
             for (int i = 0; i < WorksiteJob.Stages.Length; i++)
@@ -62,10 +62,15 @@ public sealed class WorksitePpoPreview : EditorWindow
                     }
                 }
             }
-            seed = EditorGUILayout.IntField("맵 시드", seed);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                seed = EditorGUILayout.IntField("맵 시드", seed);
+                if (GUILayout.Button("새 시드", GUILayout.Width(70))) seed = Guid.NewGuid().GetHashCode();
+            }
             seconds = EditorGUILayout.FloatField("제한 시간 (시뮬레이션 초)", seconds);
             speed = EditorGUILayout.Slider("시연 배속", speed, 1, 100);
-            if (GUILayout.Button("시연 시작")) StartPreview();
+            if (GUILayout.Button("맵만 보기 · 수동 조작")) StartPreview(true);
+            if (GUILayout.Button("시연 시작")) StartPreview(false);
         }
         if (!string.IsNullOrEmpty(error)) EditorGUILayout.HelpBox(error, MessageType.Error);
         if (runner)
@@ -85,8 +90,10 @@ public sealed class WorksitePpoPreview : EditorWindow
                     if (GUILayout.Button("이동 목표 = 성토부 중심")) SetTarget(site, site.Map.FillZone);
                 }
             }
-            if (GUILayout.Button("시연 종료")) EditorApplication.ExitPlaymode();
         }
+        if (EditorApplication.isPlaying && mapStatus != null) EditorGUILayout.LabelField("상태", mapStatus);
+        if (EditorApplication.isPlaying && (runner || mapStatus != null) && GUILayout.Button("시연 종료"))
+            EditorApplication.ExitPlaymode();
     }
 
     static void SetTarget(ExcavationWorksite site, Bounds zone)
@@ -96,13 +103,13 @@ public sealed class WorksitePpoPreview : EditorWindow
         site.SetTravelTarget(target);
     }
 
-    void StartPreview()
+    void StartPreview(bool mapOnly)
     {
         try
         {
             if (seconds <= 0 || !float.IsFinite(seconds)) throw new ArgumentException("양수인 제한 시간을 지정하세요.");
             for (int i = 0; i < checkpoints.Length; i++)
-                if (Required(i) && !File.Exists(checkpoints[i]))
+                if (!mapOnly && Required(i) && !File.Exists(checkpoints[i]))
                     throw new FileNotFoundException(WorksiteJob.Stages[i] + " 정책 파일을 선택하세요.");
             if (SceneManager.GetActiveScene().path != WorksitePpoWorkerBuild.ScenePath)
             {
@@ -113,7 +120,9 @@ public sealed class WorksitePpoPreview : EditorWindow
                 drive = checkpoints[0], pivot = checkpoints[1], move = checkpoints[2], scoop = checkpoints[3],
                 dump = checkpoints[4], phase = mode < WorksiteJob.Stages.Length ? phaseIndex + 1 : 0,
                 seconds = seconds, timeScale = speed, seed = seed, evaluate = true };
+            SessionState.SetBool(MapOnly, mapOnly);
             SessionState.SetString(Pending, JsonUtility.ToJson(settings));
+            mapStatus = null;
             error = null;
             EditorApplication.EnterPlaymode();
         }
@@ -130,8 +139,29 @@ public sealed class WorksitePpoPreview : EditorWindow
         SessionState.EraseString(Pending);
         try
         {
-            runner = new GameObject("Worksite policy preview").AddComponent<WorksitePpoWorker>();
-            runner.BeginPreview(JsonUtility.FromJson<WorksiteJob>(json));
+            var job = JsonUtility.FromJson<WorksiteJob>(json);
+            if (SessionState.GetBool(MapOnly, false))
+            {
+                site.BeginStage(job.seed, job.stage, job.phase, manual: true);
+                Time.timeScale = job.timeScale;
+                mapStatus = $"{job.stage}   ·   시드 {job.seed}   ·   수동 조작";
+            }
+            else
+            {
+                runner = new GameObject("Worksite policy preview").AddComponent<WorksitePpoWorker>();
+                runner.BeginPreview(job);
+            }
+            // The navigation goal or a far delivery zone may be outside the scene's default framing.
+            Camera camera = Camera.main;
+            if (camera && camera.orthographic)
+            {
+                Bounds framing = site.Map.DigZone;
+                if (!site.Map.VirtualGoal) framing.Encapsulate(site.Map.FillZone);
+                foreach (Renderer part in site.Map.Machine.GetComponentsInChildren<Renderer>())
+                    framing.Encapsulate(part.bounds);
+                camera.transform.position = framing.center - camera.transform.forward * 20f;
+                camera.orthographicSize = (framing.extents.magnitude + 1f) / Mathf.Min(1f, camera.aspect);
+            }
         }
         catch (Exception exception)
         {

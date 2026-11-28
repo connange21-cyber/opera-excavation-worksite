@@ -69,8 +69,8 @@ function Run-Unity([string]$Exe, [string[]]$Arguments, [string]$Log) {
 $logs = [IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'Logs')).FullName
 $id = [Guid]::NewGuid().ToString('N')
 $PlayerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PlayerPath)
-# Players built before phase selection silently ignore the selected step.
-$buildId = 'worksite-numbered-manual-phase-v2'
+# An older player would train with different map, observation and action semantics.
+$buildId = 'worksite-v3-158x27-200ms'
 $stamp = "$PlayerPath.worksite-version"
 $playerExists = Test-Path -LiteralPath $PlayerPath -PathType Leaf
 $currentPlayer = $playerExists -and (Test-Path -LiteralPath $stamp -PathType Leaf) -and
@@ -107,6 +107,6 @@ $configPath = Join-Path $logs "worksite-config-$id.json"
 [IO.File]::WriteAllText($configPath, ($config | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
 $trainLog = Join-Path $logs "worksite-train-$id.log"
 $selection = if ($Phase) { "step $(@{drive='1';pivot='2';move='3';scoop='4A';dump='4B'}[$Stage])-$Phase" } else { 'curriculum' }
-Write-Host "Stage $Stage | $selection | per-policy target $Episodes | workers $Workers | batch $BatchSize | time scale $TimeScale | auto advance $($AutoAdvance.IsPresent)"
+Write-Host "Worksite v3 | Stage $Stage | $selection | per-policy target $Episodes | workers $Workers | batch $BatchSize | time scale $TimeScale | auto advance $($AutoAdvance.IsPresent)"
 Write-Host "Log: $trainLog"
 Run-Unity $PlayerPath @('-batchmode','-nographics','-worksiteTrain',$configPath) $trainLog

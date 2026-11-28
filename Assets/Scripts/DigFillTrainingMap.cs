@@ -36,6 +36,7 @@ public sealed class DigFillTrainingMap : MonoBehaviour
     public Bounds FillZone { get; private set; }
     public bool LockChassisAndSwing { get; set; }
     public bool RandomizeBoxLayout => randomizeBoxLayout;
+    public bool VirtualGoal { get; private set; }
     [SerializeField] bool enableLocalTravel;
     public Terrain Surface { get; private set; }
     public DiffDriveController Tracks { get; private set; }
@@ -51,6 +52,9 @@ public sealed class DigFillTrainingMap : MonoBehaviour
     Transform inactiveTemplates;
     TerrainData ground;
     Vector3 moundCenter, pitCenter;
+    float moundRadius = MoundRadius, pitRadius = PitRadius, moundHeight = 1f, pitDepth = 1f;
+    float chassisYaw;
+    Vector3 initialJointOffset;
     float[,] initialHeights;
     LineRenderer cutOutline, fillOutline;
     Collider[] bucketShell;
@@ -99,7 +103,7 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         moundCenter = MoundCenter;
         pitCenter = PitCenter;
         if (randomizeBoxLayout)
-            SampleLayout(1); // The runtime map also needs valid geometry before the first episode starts.
+            SampleLayout(new System.Random(1)); // The runtime map also needs valid geometry before the first episode starts.
         inactiveTemplates = new GameObject("Inactive training templates").transform;
         inactiveTemplates.SetParent(transform, false);
         inactiveTemplates.gameObject.SetActive(false);
@@ -118,32 +122,78 @@ public sealed class DigFillTrainingMap : MonoBehaviour
 
     public void ResetTrialLayout(int layoutSeed)
     {
+        SetTerrainProfile(false);
+        chassisYaw = 0;
+        initialJointOffset = Vector3.zero;
         if (!randomizeBoxLayout)
         {
             Soil.ResetTrainingEpisode();
             return;
         }
-        SampleLayout(layoutSeed);
+        SampleLayout(new System.Random(layoutSeed));
         ApplyLayout();
     }
 
-    // Navigation uses the real A/B surfaces, with level ground on the approach.
-    // The easy straight-drive map puts A on the track axis; later maps draw its bearing over 360°.
-    internal void ResetStageLayout(int seed, bool navigation, bool straight)
+    internal void ResetStageLayout(int seed, string stage, int phase)
     {
+        var rng = new System.Random(seed);
+        float Draw(float min, float max) => Mathf.Lerp(min, max, (float)rng.NextDouble());
+        Vector2 Point(float radius, float yaw)
+        {
+            float theta = yaw * Mathf.Deg2Rad;
+            return new Vector2(Mathf.Sin(theta), Mathf.Cos(theta)) * radius;
+        }
+        bool navigation = stage == "drive" || stage == "pivot" || stage == "move";
+        SetTerrainProfile(navigation);
+        chassisYaw = Draw(0f, 360f);
+        initialJointOffset = Vector3.zero;
         if (navigation)
         {
-            var rng = new System.Random(seed);
-            float angle = straight ? rng.Next(2) * Mathf.PI : (float)rng.NextDouble() * 2f * Mathf.PI;
-            var direction = new Vector2(Mathf.Sin(angle), Mathf.Cos(angle));
-            float radius = Mathf.Lerp(5f, 8f, (float)rng.NextDouble());
-            var cut = direction * radius;
-            float side = rng.Next(2) == 0 ? 1f : -1f;
-            var fill = cut + side * new Vector2(direction.y, -direction.x) * 4.6f;
-            if (!TryLayout(cut, fill)) throw new InvalidOperationException("Navigation boxes overlap or leave the worksite.");
+            bool straight = stage == "drive" && phase == 1 || stage == "move" && rng.Next(4) == 0;
+            float bearing = straight ? rng.Next(2) * 180f : Draw(-180f, 180f);
+            if (stage == "pivot" && phase >= 2)
+                bearing = (rng.Next(2) == 0 ? -1f : 1f) * Draw(12f, 180f);
+            float radius = stage == "move" ? Draw(4f, 9f) : Draw(5f, 8f);
+            var cut = Point(radius, chassisYaw + bearing);
+            // The terrain volume tracker requires two separate footprints. B is inactive in these phases.
+            if (!TryLayout(cut, -cut)) throw new InvalidOperationException("Navigation goal is outside the worksite.");
+            if (stage == "pivot" || stage == "move")
+                initialJointOffset = new Vector3(Draw(10f, 18f), Draw(-18f, -10f), Draw(8f, 15f));
         }
-        else SampleLayout(seed); // Both A and B are inside the reach of the stationary excavator.
+        else
+        {
+            if (stage == "combined")
+            {
+                float yaw = Draw(0f, 360f);
+                var cut = Point(Draw(6f, 8f), yaw);
+                var fill = Point(Draw(6f, 8f), yaw + Draw(110f, 250f));
+                if (!TryLayout(cut, fill)) throw new InvalidOperationException("Combined zones are outside the worksite.");
+            }
+            else
+                SampleLayout(rng); // Both real zones are initially reachable from the same working stance.
+
+            initialJointOffset = new Vector3(Draw(-2f, 3f), Draw(-4f, 2f), Draw(-3f, 3f));
+            // In later phases vary the spatial distribution inside A as well as A/B locations.
+            if (stage != "scoop" || phase >= 2)
+            {
+                moundRadius = Draw(.9f, 1.25f);
+                moundHeight = Draw(.55f, 1f);
+                moundCenter += new Vector3(Draw(-.28f, .28f), 0f, Draw(-.28f, .28f));
+                pitRadius = Draw(.85f, 1.15f);
+                pitDepth = Draw(.55f, 1f);
+            }
+        }
         ApplyLayout();
+    }
+
+    void SetTerrainProfile(bool virtualGoal)
+    {
+        VirtualGoal = virtualGoal;
+        // Keep the solid contact collider for bucket-supported turns, with no material conversion.
+        Soil.enable = !virtualGoal;
+        moundRadius = MoundRadius;
+        pitRadius = PitRadius;
+        moundHeight = pitDepth = 1f;
     }
 
     void ApplyLayout()
@@ -151,14 +201,14 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         Soil.ResetTrainingEpisode(DigZone, FillZone, BuildHeights());
         PositionOutline(cutOutline, DigZone);
         PositionOutline(fillOutline, FillZone);
+        fillOutline.enabled = !VirtualGoal;
     }
 
-    void SampleLayout(int layoutSeed)
+    void SampleLayout(System.Random random)
     {
         if (!(MinRadius <= radiusRange.x && radiusRange.x <= radiusRange.y && radiusRange.y <= MaxRadius &&
               MinBearing <= bearingRange.x && bearingRange.x <= bearingRange.y && bearingRange.y <= MaxBearing))
             throw new ArgumentException("Use ordered radius and bearing ranges within 3.1–4.2 m and 0–360 degrees.");
-        var random = new System.Random(layoutSeed);
         Vector2 SamplePoint() => SectorPoint((float)random.NextDouble(), (float)random.NextDouble());
         for (int attempt = 0; attempt < 128; attempt++)
         {
@@ -186,7 +236,7 @@ public sealed class DigFillTrainingMap : MonoBehaviour
     bool TryLayout(Vector2 a, Vector2 b)
     {
         Bounds cut = cutBox, fill = fillBox;
-        cut.center = new Vector3(a.x, cut.center.y, a.y);
+        cut.center = new Vector3(a.x, VirtualGoal ? 0f : cut.center.y, a.y);
         fill.center = new Vector3(b.x, fill.center.y, b.y);
         // The soil tracker works on an XZ heightmap. Keep one grid cell between full footprints.
         if (Mathf.Abs(a.x - b.x) < cut.extents.x + fill.extents.x + GridSpacing &&
@@ -241,7 +291,7 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         Gizmos.color = new Color(1f, .45f, .1f);
         Gizmos.DrawWireCube(a.center, a.size);
         Gizmos.color = Color.cyan;
-        Gizmos.DrawWireCube(b.center, b.size);
+        if (!VirtualGoal) Gizmos.DrawWireCube(b.center, b.size);
         Gizmos.color = previousColor;
     }
 
@@ -277,8 +327,11 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         for (int z = 0; z < Resolution; z++)
             for (int x = 0; x < Resolution; x++)
                 initialHeights[z, x] = .5f;
-        AddProfile(moundCenter, MoundRadius, 1.0f);
-        AddProfile(pitCenter, PitRadius, -1.0f);
+        if (!VirtualGoal)
+        {
+            AddProfile(moundCenter, moundRadius, moundHeight);
+            AddProfile(pitCenter, pitRadius, -pitDepth);
+        }
         return initialHeights;
     }
 
@@ -291,13 +344,6 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         for (int z = firstZ; z <= lastZ; z++)
             for (int x = firstX; x <= lastX; x++)
                 initialHeights[z, x] += height / GroundHeight * Profile(x * GridSpacing - half, z * GridSpacing - half, center, radius);
-    }
-
-    float HeightAt(float worldX, float worldZ)
-    {
-        Vector3 origin = transform.position;
-        float x = worldX - origin.x, z = worldZ - origin.z;
-        return origin.y + 1.0f * Profile(x, z, moundCenter, MoundRadius) - 1.0f * Profile(x, z, pitCenter, PitRadius);
     }
 
     static float Profile(float x, float z, Vector3 center, float radius)
@@ -341,7 +387,7 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         {
             float x = i == 0 || i == 3 ? bounds.min.x : bounds.max.x;
             float z = i < 2 ? bounds.min.z : bounds.max.z;
-            line.SetPosition(i, new Vector3(x, HeightAt(x, z) + .15f, z));
+            line.SetPosition(i, new Vector3(x, SurfaceY(new Vector3(x, 0f, z)) + .15f, z));
         }
     }
 
@@ -385,15 +431,17 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         bucketShell = bucket.Find("bucket_inner").GetComponentsInChildren<MeshCollider>(true);
         if (!Tip || bucketShell.Length == 0) throw new InvalidOperationException("Missing ZX120 bucket tip or shell.");
         if (enableLocalTravel) Soil.BindTrainingPayloadBucket(Bucket, bucketShell);
-        float[] start = { -46f, 114f, 46f, 0f };
+        float[] start = { -46f + initialJointOffset.x, 114f + initialJointOffset.y, 46f + initialJointOffset.z, 0f };
         for (int i = 0; i < Joints.Length; ++i)
         {
             var drive = Joints[i].xDrive;
+            if (Joints[i].twistLock == ArticulationDofLock.LimitedMotion)
+                start[i] = Mathf.Clamp(start[i], drive.lowerLimit, drive.upperLimit);
             drive.target = start[i];
             drive.targetVelocity = 0;
             Joints[i].xDrive = drive;
         }
-        Machine.SetPositionAndRotation(transform.position + new Vector3(0, .08f, 0), Quaternion.identity);
+        Machine.SetPositionAndRotation(transform.position + new Vector3(0, .08f, 0), Quaternion.Euler(0f, chassisYaw, 0f));
         var root = Machine.Find("base_link").GetComponent<ArticulationBody>();
         if (LockChassisAndSwing) root.immovable = true;
         if (enableLocalTravel)

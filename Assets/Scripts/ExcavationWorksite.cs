@@ -31,17 +31,18 @@ public sealed class ExcavationWorksite : MonoBehaviour
 
     internal float BucketVolumeM3 => bucketVolumeM3;
     internal Vector3 TravelTarget => travelTarget.position;
+    internal float PivotGoalYaw { get; private set; }
 
     // Start a new physical episode; called exactly once, never between two skills of the same episode.
-    internal void BeginStage(int seed, bool navigation, bool straight)
+    public void BeginStage(int seed, string stage, int phase, bool manual = false)
     {
         if (!Map || !Rig) throw new InvalidOperationException("Wait for the worksite to start before creating a stage.");
-        keyboardControl = false;
+        keyboardControl = manual;
         directBearing = true;
         ActiveLayoutSeed = seed;
         SetCommand(StraightDriveTraining.Brake, BucketPivotArea.Hold);
         appliedDrive = StraightDriveTraining.Brake;
-        Map.ResetStageLayout(seed, navigation, straight);
+        Map.ResetStageLayout(seed, stage, phase);
         Map.ResetMachine();
         // Every skill starts with the same dynamic rig used at a combined handoff.
         // Neutral tracks still use the ordinary wheel-contact brake and release it on swing.
@@ -93,10 +94,11 @@ public sealed class ExcavationWorksite : MonoBehaviour
         return Mathf.Abs(Mathf.DeltaAngle(Rig.Heading, bearing)) > 90f ? bearing + 180f : bearing;
     }
 
-    void ResetPivotReference()
+    internal void ResetPivotReference()
     {
         lastTarget = travelTarget.position;
-        pivot.Begin(Rig, GoalYaw(), directBearing ? (Vector3?)lastTarget : null);
+        PivotGoalYaw = GoalYaw();
+        pivot.Begin(Rig, PivotGoalYaw, directBearing ? (Vector3?)lastTarget : null);
     }
 
     // A future controller can own the two commands with keyboardControl off in the Inspector.
@@ -141,13 +143,9 @@ public sealed class ExcavationWorksite : MonoBehaviour
     void FixedUpdate()
     {
         if (!Rig) return;
-        // B's pivot measures a manoeuvre from rest. Refresh its origin while driving,
-        // so a later pivot uses the bearing at the new vehicle position.
-        if (lastTarget != travelTarget.position || driveCommand != StraightDriveTraining.Brake ||
-            appliedDrive != StraightDriveTraining.Brake)
-            ResetPivotReference();
-        else
-            pivot.Tick(Time.fixedDeltaTime);
+        // A pivot manoeuvre may include track motion; preserve its heading and lift history between decisions.
+        if (lastTarget != travelTarget.position) ResetPivotReference();
+        pivot.Tick(Time.fixedDeltaTime);
         Rig.ApplyWorksiteCommand(driveCommand, jointCommand, Time.fixedDeltaTime);
         appliedDrive = driveCommand;
         if (!Application.isBatchMode && Time.unscaledTime >= nextDisplay)
@@ -177,22 +175,27 @@ public sealed class ExcavationWorksite : MonoBehaviour
         goal.y = Rig.Chassis.position.y;
         StraightDriveTraining.Observe(Rig.Chassis, goal, GoalYaw(), previousDriveAction, values);
         pivot.Copy(values, StraightDriveTraining.ObservationCount);
-        float load = Map.Soil.TrainingPayloadM3();
+        float load = Map.VirtualGoal ? 0f : Map.Soil.TrainingPayloadM3();
         DigFillTrainingAgent.WriteObservations(Map, values, DigOffset, load / bucketVolumeM3,
-            DigFillTrainingAgent.NormalizeVolume(Map.Soil.TerrainFillVolume - baselineFill, bucketVolumeM3),
-            DigFillTrainingAgent.NormalizeVolume(Map.Soil.TerrainCutVolume - baselineCut, bucketVolumeM3),
+            Map.VirtualGoal ? 0f : DigFillTrainingAgent.NormalizeVolume(Map.Soil.TerrainFillVolume - baselineFill, bucketVolumeM3),
+            Map.VirtualGoal ? 0f : DigFillTrainingAgent.NormalizeVolume(Map.Soil.TerrainCutVolume - baselineCut, bucketVolumeM3),
             remainingDigFraction);
         // Worksite v1: A's old target-angle slot now records the actual signed swing speed command.
         values[DigOffset + 11] = Rig.SwingCommand;
-        values[DigOffset + 22] = DigFillTrainingAgent.NormalizeVolume(Map.Soil.TrainingCutRemainingM3, bucketVolumeM3);
-        values[DigOffset + 23] = DigFillTrainingAgent.NormalizeVolume(Map.Soil.TrainingFillRemainingM3, bucketVolumeM3);
+        values[DigOffset + 22] = Map.VirtualGoal ? 0f : DigFillTrainingAgent.NormalizeVolume(Map.Soil.TrainingCutRemainingM3, bucketVolumeM3);
+        values[DigOffset + 23] = Map.VirtualGoal ? 0f : DigFillTrainingAgent.NormalizeVolume(Map.Soil.TrainingFillRemainingM3, bucketVolumeM3);
         WriteGrid(true, Map.DigZone, values, CutGridOffset);
-        WriteGrid(false, Map.FillZone, values, FillGridOffset);
+        if (Map.VirtualGoal)
+        {
+            Array.Clear(values, DigOffset + 15, 3); // No B in navigation: reserve its tip offset and grid slots.
+            Array.Clear(values, FillGridOffset, 3 * GridSide * GridSide);
+        }
+        else WriteGrid(false, Map.FillZone, values, FillGridOffset);
     }
 
     void WriteGrid(bool cut, Bounds zone, float[] values, int offset)
     {
-        Map.Soil.WriteRemainingGridM3(cut, GridSide, cellVolumes, 0);
+        if (!Map.VirtualGoal) Map.Soil.WriteRemainingGridM3(cut, GridSide, cellVolumes, 0);
         var toLocal = Quaternion.Inverse(Quaternion.Euler(0, Rig.Heading, 0));
         for (int i = 0; i < cellVolumes.Length; i++)
         {
@@ -201,7 +204,7 @@ public sealed class ExcavationWorksite : MonoBehaviour
             var local = toLocal * (center - Rig.Chassis.position);
             values[offset++] = local.x / 8f;
             values[offset++] = local.z / 8f;
-            values[offset++] = cellVolumes[i] / bucketVolumeM3;
+            values[offset++] = Map.VirtualGoal ? 0f : cellVolumes[i] / bucketVolumeM3;
         }
     }
 
@@ -230,7 +233,7 @@ public sealed class ExcavationWorksite : MonoBehaviour
     {
         if (!Rig) return;
         DrawGrid(Map.DigZone, Color.yellow);
-        DrawGrid(Map.FillZone, Color.cyan);
+        if (!Map.VirtualGoal) DrawGrid(Map.FillZone, Color.cyan);
     }
 
     void DrawGrid(Bounds zone, Color color)
