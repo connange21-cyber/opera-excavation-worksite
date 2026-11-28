@@ -3,7 +3,8 @@ using UnityEngine;
 public sealed partial class WorksiteStageEpisode
 {
     public const float ScoopFillRatio = .8f, LiftHeight = .15f;
-    float lastCut, lastLoad, lastLift, initialAim, bestAim, minimumLoadedTipY;
+    const float AlignProgressPerDegree = .60f / 180f, AlignWorseningCostPerDegree = .12f / 180f;
+    float lastCut, lastLoad, lastLift, initialAim, bestAim, previousAim, minimumLoadedTipY;
     bool alignmentFinished;
 
     float ScoopReward(float dt, float totalPayload, bool actionBoundary)
@@ -13,18 +14,23 @@ public sealed partial class WorksiteStageEpisode
         float aim = BucketAim();
         float capacity = site.BucketVolumeM3;
         float reward = 0f;
-        // 4A-1 빈 버킷 정렬. 처음 절토부를 향하며 줄인 각도 오차만 보상한다.
-        if (!alignmentFinished && totalPayload <= .001f)
-        {
-            float nextBest = Mathf.Min(bestAim, aim);
-            reward += .15f * (bestAim - nextBest) / 180f;
-            bestAim = nextBest;
-            alignmentFinished = aim <= AngularTolerance;
-        }
         bool empty = totalPayload <= .001f;
-        if (!empty) alignmentFinished = true;
         if (scoopPhase == 1)
         {
+            if (empty)
+            {
+                // 허용각 안의 미세한 움직임은 무시한다. 같은 각도를 다시 줄여도 보상을 중복 지급하지 않는다.
+                float scoredAim = Mathf.Max(aim, AngularTolerance);
+                float improvement = Mathf.Max(0f, Mathf.Max(bestAim, AngularTolerance) - scoredAim);
+                float worsening = Mathf.Max(0f, scoredAim - Mathf.Max(previousAim, AngularTolerance));
+                float gain = AlignProgressPerDegree * improvement;
+                float penalty = -AlignWorseningCostPerDegree * worsening;
+                reward += gain + penalty;
+                metrics.scoop_aim_progress_reward += gain;
+                metrics.scoop_aim_worsening_penalty += penalty;
+                bestAim = Mathf.Min(bestAim, aim);
+                previousAim = aim;
+            }
             metrics.phase_score = initialAim <= AngularTolerance ? 1f :
                 Mathf.Clamp01((initialAim - bestAim) / (initialAim - AngularTolerance));
             bool alignedAtRest = empty && aim <= AngularTolerance &&
@@ -37,6 +43,15 @@ public sealed partial class WorksiteStageEpisode
             }
             else if (!empty) End = "loaded_before_alignment";
             return reward;
+        }
+        // Later digging phases credit the initial approach once, before cutting or loading.
+        if (!empty) alignmentFinished = true;
+        if (!alignmentFinished)
+        {
+            float nextBest = Mathf.Min(bestAim, aim);
+            reward += .15f * (bestAim - nextBest) / 180f;
+            bestAim = nextBest;
+            alignmentFinished = aim <= AngularTolerance;
         }
         // 4A-2 절토량. 절토부의 순감소량을 버킷 용량으로 정규화한다.
         float cut = Mathf.Clamp01(metrics.cut_m3 / capacity);

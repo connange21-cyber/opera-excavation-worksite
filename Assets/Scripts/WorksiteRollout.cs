@@ -56,6 +56,7 @@ public sealed class WorksiteRolloutMetrics
     public bool pivot_rear_contact;
     public int pivot_edge_contacts;
     public float pivot_rear_contact_reward, pivot_edge_penalty;
+    public float scoop_aim_progress_reward, scoop_aim_worsening_penalty;
     public float phase_score;
 }
 

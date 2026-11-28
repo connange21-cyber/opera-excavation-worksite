@@ -93,7 +93,7 @@ public sealed partial class WorksiteStageEpisode
             metrics.initial_bearing_deg = initialBearing; // Signed bearing to its center at the settled pose.
             lastHeading = Rig.Heading;
             restingFrontHeight = Rig.FrontTrackHeight;
-            initialAim = bestAim = BucketAim();
+            initialAim = bestAim = previousAim = BucketAim();
             minimumLoadedTipY = float.PositiveInfinity;
             initialCut = (float)Map.Soil.TerrainCutVolume;
             return 0f;

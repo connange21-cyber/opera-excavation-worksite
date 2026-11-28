@@ -67,8 +67,11 @@ public sealed class WorksitePpoWorker : MonoBehaviour
             string queued = Path.Combine(mailbox, "job.json");
             if (!File.Exists(queued)) return;
             string active = Path.Combine(mailbox, "active.json");
-            File.Move(queued, active);
-            StartEpisode(JsonUtility.FromJson<WorksiteJob>(File.ReadAllText(active)));
+            // A Windows file lock can outlive the rename. Retry each file operation separately.
+            WorksiteRollout.RetrySharing(() => File.Move(queued, active));
+            string contents = null;
+            WorksiteRollout.RetrySharing(() => contents = File.ReadAllText(active));
+            StartEpisode(JsonUtility.FromJson<WorksiteJob>(contents));
         }
         catch (Exception error) { Fail(error); }
     }
@@ -232,7 +235,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         Status = $"{job.stage} / {episode.PhaseName} / {episode.End} / reward {totalReward:F3} / phase score {episode.PhaseScore:P0}";
         if (!preview)
         {
-            File.Delete(Path.Combine(mailbox, "active.json"));
+            WorksiteRollout.RetrySharing(() => File.Delete(Path.Combine(mailbox, "active.json")));
             WorksiteRollout.Write(Path.Combine(mailbox, "result.bin"), job, trajectory,
                 episode.Success, episode.End, episode.MetricsJson, totalReward);
             Time.timeScale = 0f;
