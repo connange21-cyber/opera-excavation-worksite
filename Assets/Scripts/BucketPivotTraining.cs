@@ -345,12 +345,17 @@ public sealed class BucketPivotTraining : MonoBehaviour
     {
         readonly Trial state = new();
 
-        public void Begin(BucketPivotArea rig, float heading)
+        public void Begin(BucketPivotArea rig, float heading, Vector3? actualGoal = null)
         {
             state.Rig = rig;
             state.Time = state.TurnOnBucket = state.FinalTurn = state.Hold = 0;
             state.WasSupported = false;
             SetPivotReference(state, heading);
+            if (actualGoal.HasValue)
+            {
+                state.Goal = actualGoal.Value;
+                state.SignedError = AngleError(rig.Chassis.position, rig.Heading, state.Goal);
+            }
         }
 
         public void Tick(float dt)

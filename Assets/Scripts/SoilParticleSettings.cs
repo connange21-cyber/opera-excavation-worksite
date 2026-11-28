@@ -183,8 +183,8 @@ public class SoilParticleSettings : MonoBehaviour
     private TerrainBoxVolume cutBox, fillBox;
     private Collider[] payloadShell;
     private readonly float[,] nextTrainingPatch = new float[3, 3];
-    // Intervals of carried material still present in each B height column (metres above terrain origin).
-    private readonly Dictionary<Vector2Int, List<(double bottom, double top)>> depositedLayers = new();
+    // Remember material origin even when a deposit is cut a second time or was dropped outside B.
+    private readonly Dictionary<Vector2Int, List<(double bottom, double top, double source, bool carried)>> depositedLayers = new();
     private bool trainingTerrainDirty;
     private int depositedParticles;
     public bool TrainingActive => trainingTerrain != null;
@@ -211,6 +211,7 @@ public class SoilParticleSettings : MonoBehaviour
     public double TrainingInsideCutM3 { get; private set; }
     public double TrainingOutsideCutM3 { get; private set; }
     public double TrainingRetainedDumpM3 { get; private set; }
+    public double TrainingRetainedCutSourceM3 { get; private set; }
 
     // Give each height sample its surrounding half-cell on each side. At a box or
     // tile boundary only the overlapping footprint contributes to the volume.
@@ -422,7 +423,7 @@ public class SoilParticleSettings : MonoBehaviour
     public void BeginTrainingRewardMeasurement()
     {
         depositedLayers.Clear();
-        TrainingInsideCutM3 = TrainingOutsideCutM3 = TrainingRetainedDumpM3 = 0;
+        TrainingInsideCutM3 = TrainingOutsideCutM3 = TrainingRetainedDumpM3 = TrainingRetainedCutSourceM3 = 0;
         foreach (var rock in rocks)
         {
             var detector = rock.GetComponent<RockObjectDetector>();
@@ -677,7 +678,7 @@ public class SoilParticleSettings : MonoBehaviour
         => ChangeTrainingPatch(point, volume, false, out inFill, out _);
 
     private bool ChangeTrainingPatch(Vector3 point, float volume, bool dischargedPayload, out bool inFill,
-                                     out double cutZoneFraction)
+                                     out double cutZoneFraction, double depositedSource = 0)
     {
         inFill = false;
         cutZoneFraction = 0;
@@ -707,35 +708,33 @@ public class SoilParticleSettings : MonoBehaviour
         }
         trainingTerrain.SetHeightsDelayLOD(x - 1, z - 1, nextTrainingPatch);
         var changedSamples = new RectInt(x - 1, z - 1, 3, 3);
-        if (volume < 0 || dischargedPayload)
         {
             // Read Unity's stored heights. This counts fractional cells at the A/B edges and
             // actual removed material, even when a particle's spawn point is offset from the cut.
             float[,] after = trainingTerrain.GetHeights(x - 1, z - 1, 3, 3);
             double sampleArea = (double)spacing.x * spacing.z;
-            double insideCut = 0, outsideCut = 0;
+            double insideCut = 0, outsideCut = 0, originalSource = 0;
             for (int row = 0; row < 3; row++)
             for (int col = 0; col < 3; col++)
             {
                 int sx = changedSamples.x + col, sz = changedSamples.y + row;
                 double oldHeight = (double)before[row, col] * spacing.y, newHeight = (double)after[row, col] * spacing.y;
+                double insideArea = cutBox.SampleArea(sx, sz);
                 if (newHeight < oldHeight)
                 {
-                    double insideArea = cutBox.SampleArea(sx, sz);
                     insideCut += (oldHeight - newHeight) * insideArea;
                     outsideCut += (oldHeight - newHeight) * Math.Max(0, sampleArea - insideArea);
                 }
                 double fillArea = fillBox.SampleArea(sx, sz);
-                if (fillArea > 0)
-                    TrackDepositedLayer(new Vector2Int(sx, sz), fillArea, fillBox.ClipHeight(oldHeight),
-                                        fillBox.ClipHeight(newHeight), dischargedPayload);
+                originalSource += sampleArea * TrackDepositedLayer(new Vector2Int(sx, sz), fillArea, oldHeight,
+                    newHeight, insideArea / sampleArea, depositedSource, dischargedPayload);
             }
             TrainingInsideCutM3 += insideCut;
             TrainingOutsideCutM3 += outsideCut;
             // Normalize by the actual removed volume: stored terrain heights are quantized,
             // while each simulated particle carries exactly particle_volume cubic metres.
             double removed = insideCut + outsideCut;
-            if (removed > 0) cutZoneFraction = insideCut / removed;
+            if (removed > 0) cutZoneFraction = Math.Clamp(originalSource / removed, 0, 1);
         }
         cutBox.MarkChanged(changedSamples);
         fillBox.MarkChanged(changedSamples);
@@ -743,38 +742,58 @@ public class SoilParticleSettings : MonoBehaviour
         return true;
     }
 
-    private void TrackDepositedLayer(Vector2Int cell, double area, double before, double after, bool dischargedPayload)
+    // Return the thickness of A-origin soil removed from this column. Fractions preserve mixed edge cells.
+    private double TrackDepositedLayer(Vector2Int cell, double fillArea, double before, double after,
+                                      double nativeFraction, double source, bool carried)
     {
         depositedLayers.TryGetValue(cell, out var layers);
-        if (after > before && dischargedPayload)
+        if (after > before)
         {
             if (layers == null)
-                depositedLayers[cell] = layers = new List<(double bottom, double top)>();
-            // A later uncarried deposit can cover these layers. Preserve the gap so removing
-            // just that cover does not remove legitimate dump credit.
-            if (layers.Count > 0 && layers[layers.Count - 1].top == before)
-                layers[layers.Count - 1] = (layers[layers.Count - 1].bottom, after);
+                depositedLayers[cell] = layers = new List<(double, double, double, bool)>();
+            if (layers.Count > 0 && layers[^1].top == before && layers[^1].source == source && layers[^1].carried == carried)
+                layers[^1] = (layers[^1].bottom, after, source, carried);
             else
-                layers.Add((before, after));
-            TrainingRetainedDumpM3 += (after - before) * area;
+                layers.Add((before, after, source, carried));
+            if (carried)
+            {
+                double gain = (fillBox.ClipHeight(after) - fillBox.ClipHeight(before)) * fillArea;
+                TrainingRetainedDumpM3 += gain;
+                TrainingRetainedCutSourceM3 += gain * source;
+            }
+            return 0;
         }
-        else if (after < before && layers != null)
+        double originThickness = (before - after) * nativeFraction;
+        if (after < before && layers != null)
         {
             while (layers.Count > 0)
             {
-                var layer = layers[layers.Count - 1];
+                var layer = layers[^1];
                 if (layer.top <= after) break;
-                TrainingRetainedDumpM3 -= (layer.top - Math.Max(layer.bottom, after)) * area;
+                double bottom = Math.Max(layer.bottom, after);
+                double top = Math.Min(before, layer.top);
+                if (top > bottom)
+                {
+                    originThickness += (top - bottom) * (layer.source - nativeFraction);
+                    if (layer.carried)
+                    {
+                        double loss = (fillBox.ClipHeight(top) - fillBox.ClipHeight(bottom)) * fillArea;
+                        TrainingRetainedDumpM3 -= loss;
+                        TrainingRetainedCutSourceM3 -= loss * layer.source;
+                    }
+                }
                 if (layer.bottom < after)
                 {
-                    layers[layers.Count - 1] = (layer.bottom, after);
+                    layers[^1] = (layer.bottom, after, layer.source, layer.carried);
                     break;
                 }
                 layers.RemoveAt(layers.Count - 1);
             }
             if (layers.Count == 0) depositedLayers.Remove(cell);
             TrainingRetainedDumpM3 = Math.Max(0, TrainingRetainedDumpM3);
+            TrainingRetainedCutSourceM3 = Math.Max(0, TrainingRetainedCutSourceM3);
         }
+        return originThickness;
     }
 
     internal void DiscardTrainingRock(GameObject rock)
@@ -800,7 +819,8 @@ public class SoilParticleSettings : MonoBehaviour
             Vector3 point = rock.transform.position;
             var detector = rock.GetComponent<RockObjectDetector>();
             bool dischargedPayload = detector.WasInTrainingPayload && !InsideTrainingPayload(point);
-            if (ChangeTrainingPatch(point, particle_volume, dischargedPayload, out bool inFill, out _))
+            double source = particle_volume > 0 ? Math.Clamp(detector.CutZoneSourceM3 / particle_volume, 0, 1) : 0;
+            if (ChangeTrainingPatch(point, particle_volume, dischargedPayload, out bool inFill, out _, source))
             {
                 if (trainingDig.Contains(point)) returnedToDigCount++;
                 if (inFill && detector.TrainingCarried) depositedParticles++;

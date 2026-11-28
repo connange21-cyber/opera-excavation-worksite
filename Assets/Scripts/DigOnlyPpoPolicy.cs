@@ -12,6 +12,7 @@ public sealed class DigOnlyPpoPolicy
     const int BucketPivotMagic = 0x31564950; // PIV1, including the pivot action-space size
     const int GroundNavigationMagic = 0x3156414E; // NAV1
     const int PivotDriveManagerMagic = 0x3152474D; // MGR1 (38 inputs, drive/pivot)
+    const int WorksiteMagic = 0x31535740; // A distinct checkpoint signature per worksite skill.
     readonly int inputs, stride, outputStart, outputCount, actionCount, checkpointMagic;
     readonly float[] weights, gradient, first, second;
     readonly float[] hidden = new float[Hidden], probabilities;
@@ -40,14 +41,26 @@ public sealed class DigOnlyPpoPolicy
     public static DigOnlyPpoPolicy CreatePivotDriveManager(int observationCount, int seed, int actionCount) =>
         new DigOnlyPpoPolicy(observationCount, seed, actionCount, PivotDriveManagerMagic);
 
+    public static DigOnlyPpoPolicy CreateWorksite(string stage, int seed) =>
+        new DigOnlyPpoPolicy(WorksiteJob.Inputs, seed, WorksiteJob.Actions(stage),
+                             WorksiteMagic + WorksiteJob.StageIndex(stage));
+
+    public static DigOnlyPpoPolicy LoadWorksite(string path, string stage) =>
+        Load(path, WorksiteJob.Inputs, WorksiteJob.Actions(stage), WorksiteMagic + WorksiteJob.StageIndex(stage));
+
+    // Identical snapshot weights, independent exploration for each episode in the worker pool.
+    public void SetSamplingSeed(int seed) => rng = seed == 0 ? 1u : unchecked((uint)seed);
+
+    bool IsWorksite => checkpointMagic >= WorksiteMagic && checkpointMagic < WorksiteMagic + WorksiteJob.Stages.Length;
+
     DigOnlyPpoPolicy(int inputs, int seed, int actionCount, int checkpointMagic)
     {
-        outputCount = checkpointMagic == GroundNavigationMagic || checkpointMagic == PivotDriveManagerMagic
+        this.checkpointMagic = checkpointMagic;
+        outputCount = IsWorksite || checkpointMagic == GroundNavigationMagic || checkpointMagic == PivotDriveManagerMagic
             ? actionCount + 1 : LegacyOutputs;
         if (actionCount < 2 || actionCount >= outputCount) throw new ArgumentOutOfRangeException(nameof(actionCount));
         this.inputs = inputs;
         this.actionCount = actionCount;
-        this.checkpointMagic = checkpointMagic;
         probabilities = new float[actionCount];
         stride = inputs + 1;
         outputStart = Hidden * stride;
@@ -150,6 +163,14 @@ public sealed class DigOnlyPpoPolicy
                     float trace = (float)Math.Pow(Lambda, step.DurationSeconds);
                     advantage = discount * (step.Reward + nextValue + trace * advantage) - step.Value;
                 }
+                else if (checkpointMagic == WorksiteMagic + WorksiteJob.MoveIndex)
+                {
+                    // Manager actions can span different time intervals. The worker emits the
+                    // sum earned during this decision; bootstrap and trace use elapsed seconds.
+                    float discount = (float)Math.Pow(Gamma, step.DurationSeconds);
+                    float trace = (float)Math.Pow(Lambda, step.DurationSeconds);
+                    advantage = step.Reward - step.Value + discount * (nextValue + trace * advantage);
+                }
                 else
                 {
                     advantage = step.Reward + Gamma * nextValue - step.Value + Gamma * Lambda * advantage;
@@ -162,7 +183,14 @@ public sealed class DigOnlyPpoPolicy
                 count++;
             }
         }
-        if (count == 0) throw new InvalidOperationException("PPO needs at least one decision.");
+        if (count == 0)
+        {
+            // Every 4B attempt in this batch timed out under the frozen scoop policy.
+            // They count as failed tasks but produced no dump actions to differentiate.
+            if (!IsWorksite) throw new InvalidOperationException("PPO needs at least one decision.");
+            Episodes += episodeCount;
+            return;
+        }
         float mean = (float)(sum / count);
         float deviation = (float)Math.Sqrt(Math.Max(0, squares / count - sum / count * (sum / count)) + 1e-8);
         for (int epoch = 0; epoch < Epochs; epoch++)
@@ -274,7 +302,8 @@ public sealed class DigOnlyPpoPolicy
         long expectedLength = (hasActionCount ? 6L : 5L) * sizeof(int) + 3L * sizeof(float) * policy.weights.Length;
         if (reader.BaseStream.Length != expectedLength || reader.ReadInt32() != expectedMagic ||
             reader.ReadInt32() != observationCount)
-            throw new InvalidDataException(expectedMagic == PivotDriveManagerMagic ? "Expected a drive/pivot manager PPO checkpoint (MGR1)."
+            throw new InvalidDataException(policy.IsWorksite ? $"Expected worksite stage '{WorksiteJob.Stages[expectedMagic - WorksiteMagic]}', {observationCount} inputs."
+                : expectedMagic == PivotDriveManagerMagic ? "Expected a drive/pivot manager PPO checkpoint (MGR1)."
                 : expectedMagic == GroundNavigationMagic ? "Expected a unified navigation PPO checkpoint (NAV1)."
                 : expectedMagic == BucketPivotMagic ? "Incompatible bucket-pivot PPO checkpoint." : "Incompatible PPO checkpoint.");
 

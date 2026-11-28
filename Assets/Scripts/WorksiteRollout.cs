@@ -1,0 +1,124 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using UnityEngine;
+
+[Serializable]
+public sealed class WorksiteJob
+{
+    public const int Inputs = 158, MoveIndex = 2;
+    public static readonly string[] Stages = { "drive", "pivot", "move", "scoop", "dump" };
+    public string stage, policy, drive, pivot, move, scoop, dump;
+    public int episode, seed, version;
+    public float seconds, timeScale = 100f;
+    public bool evaluate;
+
+    public static int StageIndex(string name)
+    {
+        int index = Array.IndexOf(Stages, name);
+        if (index < 0) throw new ArgumentException($"Unknown worksite stage '{name}'. Expected {string.Join(", ", Stages)}.");
+        return index;
+    }
+
+    public static int Actions(string name) => StageIndex(name) switch
+    {
+        0 => 3, MoveIndex => 2, _ => 9
+    };
+}
+
+[Serializable]
+public sealed class WorksiteRolloutMetrics
+{
+    public float distance_m, bearing_error_deg, payload_a_m3, deposited_a_m3, cut_m3, peak_lift_m, start_dump_load_m3, elapsed_s;
+}
+
+// Each trajectory identifies its behavior policy and unique job. The trainer accepts only
+// results matching its outstanding assignment, then updates after the whole batch arrives.
+public sealed class WorksiteRollout
+{
+    const int Format = 0x31525357;
+    public List<DigOnlyPpoPolicy.Step> steps;
+    public bool success;
+    public string end;
+    public float totalReward;
+    public WorksiteRolloutMetrics metrics;
+
+    public static void Write(string path, WorksiteJob job, List<DigOnlyPpoPolicy.Step> steps,
+                             bool success, string end, string metricsJson, float totalReward)
+    {
+        using (var w = new BinaryWriter(File.Create(path + ".tmp")))
+        {
+            w.Write(Format);
+            w.Write(job.stage);
+            w.Write(job.version);
+            w.Write(job.episode);
+            w.Write(job.seed);
+            w.Write(job.evaluate);
+            w.Write(success);
+            w.Write(end);
+            w.Write(totalReward);
+            w.Write(metricsJson);
+            w.Write(job.evaluate ? 0 : steps.Count);
+            if (!job.evaluate)
+                foreach (var step in steps)
+                {
+                    if (step.Observation.Length != WorksiteJob.Inputs)
+                        throw new InvalidDataException("A rollout observation must contain all 158 values.");
+                    w.Write(step.Action);
+                    w.Write(step.LogProbability);
+                    w.Write(step.Value);
+                    w.Write(step.Reward);
+                    w.Write(step.DurationSeconds);
+                    foreach (float input in step.Observation) w.Write(input);
+                }
+        }
+        RetrySharing(() => File.Move(path + ".tmp", path));
+    }
+
+    internal static void RetrySharing(Action operation)
+    {
+        for (int attempt = 0; ; attempt++)
+            try { operation(); return; }
+            catch (IOException e) when (attempt < 20 && (e.HResult & 0xffff) is 32 or 33 or 1175)
+            { Thread.Sleep(25); }
+    }
+
+    static float Number(BinaryReader r)
+    {
+        float value = r.ReadSingle();
+        if (!float.IsFinite(value)) throw new InvalidDataException("Non-finite worksite rollout value.");
+        return value;
+    }
+
+    public static WorksiteRollout Read(string path, WorksiteJob job)
+    {
+        using var r = new BinaryReader(File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        if (r.ReadInt32() != Format || r.ReadString() != job.stage || r.ReadInt32() != job.version ||
+            r.ReadInt32() != job.episode || r.ReadInt32() != job.seed || r.ReadBoolean() != job.evaluate)
+            throw new InvalidDataException($"Wrong stage, episode or policy version for {path}.");
+        var result = new WorksiteRollout {
+            success = r.ReadBoolean(), end = r.ReadString(), totalReward = Number(r),
+            metrics = JsonUtility.FromJson<WorksiteRolloutMetrics>(r.ReadString())
+        };
+        int count = r.ReadInt32();
+        long bytes = (long)count * (WorksiteJob.Inputs + 5) * sizeof(float);
+        if (count < 0 || bytes != r.BaseStream.Length - r.BaseStream.Position || string.IsNullOrEmpty(result.end) ||
+            result.metrics == null || (!job.evaluate && count == 0 &&
+                (job.stage != "dump" || result.success || (result.end != "setup_timeout" && result.end != "setup_unstable"))))
+            throw new InvalidDataException($"Incomplete or invalid trajectory for {path}.");
+        result.steps = new List<DigOnlyPpoPolicy.Step>(count);
+        for (int i = 0; i < count; i++)
+        {
+            var step = new DigOnlyPpoPolicy.Step {
+                Action = r.ReadInt32(), LogProbability = Number(r), Value = Number(r), Reward = Number(r),
+                DurationSeconds = Number(r), Observation = new float[WorksiteJob.Inputs]
+            };
+            if (step.Action < 0 || step.Action >= WorksiteJob.Actions(job.stage) || step.DurationSeconds <= 0)
+                throw new InvalidDataException($"Invalid action or decision duration at step {i}.");
+            for (int j = 0; j < step.Observation.Length; j++) step.Observation[j] = Number(r);
+            result.steps.Add(step);
+        }
+        return result;
+    }
+}

@@ -1,0 +1,354 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using UnityEngine;
+using Debug = UnityEngine.Debug;
+
+// The central player runs before scene loading. Only the worker players advance Unity physics.
+public static class WorksiteTrainer
+{
+    const string PolicyName = "policy.bin";
+    const int Milestone = 1000;
+
+    [Serializable]
+    sealed class Settings
+    {
+        public string project, stage = "drive", resumeFrom, drive, pivot, move, scoop, dump;
+        public int episodes = 10000, workers = 4, batchSize = 16, seed = 42, evalEvery = 200, evalEpisodes = 20;
+        public float seconds = 60, timeScale = 100;
+        public bool autoAdvance;
+    }
+
+    [Serializable]
+    sealed class RunInfo
+    {
+        public string stage, parentCheckpoint, requestedCheckpoint, drive, pivot, move, scoop, dump;
+        public int startingEpisode, observationCount = WorksiteJob.Inputs;
+        public Settings settings;
+    }
+
+    [Serializable]
+    sealed class Status
+    {
+        public string state, stage, message;
+        public int episode;
+    }
+
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+    static void StartIfRequested()
+    {
+        var args = Environment.GetCommandLineArgs();
+        int index = Array.IndexOf(args, "-worksiteTrain");
+        if (index < 0) return;
+        try
+        {
+            Run(args[index + 1]);
+            Application.Quit(0);
+        }
+        catch (Exception e)
+        {
+            Debug.LogError($"WORKSITE ERROR {e}");
+            Application.Quit(1);
+        }
+    }
+
+    public static void Run(string configPath)
+    {
+        var settings = new Settings();
+        JsonUtility.FromJsonOverwrite(File.ReadAllText(configPath), settings);
+        int first = WorksiteJob.StageIndex(settings.stage);
+        if (string.IsNullOrWhiteSpace(settings.project) || !Directory.Exists(settings.project) ||
+            settings.episodes < 1 || settings.workers < 1 || settings.batchSize < 1 ||
+            settings.evalEpisodes < 1 || settings.evalEvery < 1 || !float.IsFinite(settings.seconds) ||
+            settings.seconds <= 0 || !float.IsFinite(settings.timeScale) || settings.timeScale <= 0 || settings.timeScale > 100)
+            throw new ArgumentException("Invalid project, episode, worker, batch, evaluation or timing setting.");
+        string suite = Directory.CreateDirectory(Path.Combine(Path.GetFullPath(settings.project), "UserSettings", "WorksiteRuns",
+            $"{DateTime.Now:yyyyMMdd-HHmmss}_seed{settings.seed}_{Guid.NewGuid():N}")).FullName;
+        Debug.Log($"WORKSITE RUN {suite}");
+        string stage = settings.stage;
+        int committed = 0;
+        try
+        {
+            string requested = string.IsNullOrWhiteSpace(settings.resumeFrom) ? "" : Path.GetFullPath(settings.resumeFrom);
+            string resume = requested;
+            var prior = new RunInfo();
+            if (resume.Length > 0)
+            {
+                string manifest = Path.Combine(Path.GetDirectoryName(resume), "run.json");
+                if (File.Exists(manifest)) JsonUtility.FromJsonOverwrite(File.ReadAllText(manifest), prior);
+                // A running trainer replaces its live policy.bin. Pin exactly the copy loaded
+                // by this branch and stop its history at that model's committed episode.
+                if (Directory.GetParent(Path.GetDirectoryName(resume))?.Name != "checkpoints")
+                    resume = PinParent(suite, resume, settings.stage, prior, manifest);
+            }
+            string[] sources = { settings.drive, settings.pivot, settings.move, settings.scoop, settings.dump };
+            string[] inherited = { prior.drive, prior.pivot, prior.move, prior.scoop, prior.dump };
+            for (int i = 0; i < sources.Length; i++)
+            {
+                // During automatic progression an earlier stage supplies its own immutable passed checkpoint.
+                if (i >= first) { sources[i] = ""; continue; }
+                if (string.IsNullOrWhiteSpace(sources[i])) sources[i] = inherited[i];
+                if (!string.IsNullOrWhiteSpace(sources[i]))
+                {
+                    string target = Path.Combine(Directory.CreateDirectory(Path.Combine(suite, "frozen")).FullName,
+                                                 WorksiteJob.Stages[i] + ".bin");
+                    File.Copy(Path.GetFullPath(sources[i]), target);
+                    DigOnlyPpoPolicy.LoadWorksite(target, WorksiteJob.Stages[i]);
+                    sources[i] = target;
+                }
+            }
+            if (first == WorksiteJob.MoveIndex || (first == 1 && settings.autoAdvance)) Require(sources[0], "drive");
+            if (first == WorksiteJob.MoveIndex) Require(sources[1], "pivot");
+            if (first == 4) Require(sources[3], "scoop");
+            AtomicText(Path.Combine(suite, "settings.json"), JsonUtility.ToJson(settings, true));
+            using var pool = new Pool(suite, Math.Min(settings.workers, Math.Max(settings.batchSize, settings.evalEpisodes)));
+            for (int i = first; i < WorksiteJob.Stages.Length; i++)
+            {
+                stage = WorksiteJob.Stages[i];
+                string directory = Directory.CreateDirectory(Path.Combine(suite, stage)).FullName;
+                var model = resume.Length > 0 ? DigOnlyPpoPolicy.LoadWorksite(resume, stage) :
+                    DigOnlyPpoPolicy.CreateWorksite(stage, Seed(settings.seed, i, 0, false));
+                committed = model.Episodes;
+                if (committed >= settings.episodes)
+                    throw new ArgumentException($"Target {settings.episodes} must exceed {stage}'s checkpoint episode {committed}.");
+                var info = new RunInfo { stage = stage, parentCheckpoint = resume, requestedCheckpoint = requested, startingEpisode = committed, settings = settings,
+                    drive = sources[0], pivot = sources[1], move = sources[2], scoop = sources[3], dump = sources[4] };
+                AtomicText(Path.Combine(directory, "run.json"), JsonUtility.ToJson(info, true));
+                string checkpoint = Path.Combine(directory, PolicyName);
+                model.Save(checkpoint);
+                string csv = Path.Combine(directory, "episodes.csv");
+                Debug.Log($"WORKSITE CSV {csv}");
+                using var episodes = NewCsv(csv,
+                    "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s");
+                using var evaluations = NewCsv(Path.Combine(directory, "evaluations.csv"), "episode,successes,trials,success_rate,passed");
+                bool passed = false;
+                while (committed < settings.episodes && !passed)
+                {
+                    Signal(suite, "training", stage, committed, $"target={settings.episodes}");
+                    // Split at every hard boundary, even for worker/batch counts not dividing 1000.
+                    int count = Math.Min(settings.batchSize, Math.Min(settings.episodes - committed,
+                        Math.Min(Milestone - committed % Milestone, settings.evalEvery - committed % settings.evalEvery)));
+                    var results = pool.Collect(settings, info, checkpoint, committed, count, false);
+                    var trajectories = results.Select(r => r.steps).ToList();
+                    model.Train(trajectories, count);
+                    for (int j = 0; j < count; j++) LogEpisode(episodes, committed + j + 1, results[j]);
+                    episodes.Flush();
+                    model.Save(checkpoint);
+                    committed = model.Episodes;
+                    if (committed % Milestone == 0) Snapshot(directory, committed);
+                    if (committed % settings.evalEvery == 0 || committed == settings.episodes)
+                    {
+                        Signal(suite, "evaluating", stage, committed, $"held-out episodes={settings.evalEpisodes}");
+                        var tests = pool.Collect(settings, info, checkpoint, committed, settings.evalEpisodes, true);
+                        int successes = tests.Count(r => r.success);
+                        passed = 5L * successes >= 4L * tests.Length;
+                        evaluations.WriteLine(FormattableString.Invariant(
+                            $"{committed},{successes},{tests.Length},{(double)successes / tests.Length:R},{(passed ? 1 : 0)}"));
+                        evaluations.Flush();
+                        Debug.Log($"WORKSITE EVAL {stage} episode={committed} successes={successes}/{tests.Length} passed={passed}");
+                    }
+                }
+                string final = Snapshot(directory, committed);
+                sources[i] = final;
+                resume = "";
+                requested = "";
+                var outcome = passed ? "passed" : "limit";
+                Signal(suite, outcome, stage, committed, final);
+                if (!passed || !settings.autoAdvance || i == WorksiteJob.Stages.Length - 1)
+                {
+                    Debug.Log($"WORKSITE END {outcome} {stage} episode={committed} checkpoint={final}");
+                    return;
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Signal(suite, "failed", stage, committed, e.GetBaseException().Message);
+            throw;
+        }
+    }
+
+    static void Require(string path, string stage)
+    {
+        if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException($"Pass the trained {stage} checkpoint for this stage.");
+    }
+
+    static string PinParent(string suite, string source, string stage, RunInfo prior, string manifest)
+    {
+        string directory = Directory.CreateDirectory(Path.Combine(suite, "parent")).FullName;
+        string path = Path.Combine(directory, PolicyName);
+        File.Copy(source, path);
+        int cutoff = DigOnlyPpoPolicy.LoadWorksite(path, stage).Episodes;
+        string csv = Path.Combine(Path.GetDirectoryName(source), "episodes.csv");
+        using var input = new StreamReader(new FileStream(csv, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        using var output = new StreamWriter(Path.Combine(directory, "episodes.csv"), false, new UTF8Encoding(false));
+        string header = input.ReadLine();
+        if (header == null || !header.StartsWith("episode,reward,", StringComparison.Ordinal))
+            throw new InvalidDataException($"Missing worksite episode history in {csv}.");
+        output.WriteLine(header);
+        int last = prior.startingEpisode;
+        while (last < cutoff)
+        {
+            string line = input.ReadLine();
+            int comma = line?.IndexOf(',') ?? -1;
+            if (comma < 1 || !int.TryParse(line.Substring(0, comma), out int number) || number != last + 1)
+                throw new InvalidDataException($"Expected episode {last + 1} for checkpoint {source} in {csv}.");
+            last = number;
+            output.WriteLine(line);
+        }
+        if (File.Exists(manifest)) File.Copy(manifest, Path.Combine(directory, "run.json"));
+        return path;
+    }
+
+    static StreamWriter NewCsv(string path, string header)
+    {
+        var stream = new StreamWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read),
+                                      new UTF8Encoding(false));
+        stream.WriteLine(header);
+        stream.Flush();
+        return stream;
+    }
+
+    static void LogEpisode(StreamWriter writer, int episode, WorksiteRollout r)
+    {
+        var m = r.metrics;
+        string reason = "\"" + r.end.Replace("\"", "\"\"") + "\"";
+        writer.WriteLine(FormattableString.Invariant(
+            $"{episode},{r.totalReward:R},{(r.success ? 1 : 0)},{reason},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R}"));
+    }
+
+    static string Snapshot(string directory, int episode)
+    {
+        string target = Path.Combine(directory, "checkpoints", $"episode-{episode:D6}");
+        if (!Directory.Exists(target))
+        {
+            string pending = Directory.CreateDirectory(target + ".pending").FullName;
+            foreach (string file in new[] { PolicyName, "episodes.csv", "run.json" })
+                File.Copy(Path.Combine(directory, file), Path.Combine(pending, file));
+            Directory.Move(pending, target);
+            Debug.Log($"WORKSITE CHECKPOINT {target}");
+        }
+        return Path.Combine(target, PolicyName);
+    }
+
+    static void Signal(string suite, string state, string stage, int episode, string message)
+    {
+        AtomicText(Path.Combine(suite, "status.json"),
+            JsonUtility.ToJson(new Status { state = state, stage = stage, episode = episode, message = message }));
+        Debug.Log($"WORKSITE {state} {stage} {episode}: {message}");
+    }
+
+    public static void AtomicText(string path, string contents)
+    {
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, contents, new UTF8Encoding(false));
+        WorksiteRollout.RetrySharing(() =>
+        {
+            if (File.Exists(path)) File.Replace(tmp, path, null);
+            else File.Move(tmp, path);
+        });
+    }
+
+    static int Seed(int seed, int stage, int episode, bool evaluation)
+    {
+        unchecked
+        {
+            // Disjoint training/evaluation inputs to an integer permutation for each stage.
+            uint x = ((uint)episode << 1 | (evaluation ? 1u : 0u)) ^ (uint)seed ^ ((uint)stage * 0x9e3779b9u);
+            x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+            return (int)x;
+        }
+    }
+
+    sealed class Pool : IDisposable
+    {
+        readonly List<Process> players = new List<Process>();
+        readonly List<string> boxes = new List<string>();
+
+        public Pool(string suite, int workers)
+        {
+            using var central = Process.GetCurrentProcess();
+            string executable = central.MainModule.FileName;
+            try
+            {
+                for (int i = 0; i < workers; i++)
+                {
+                    string box = Directory.CreateDirectory(Path.Combine(suite, "workers", $"worker-{i:D2}")).FullName;
+                    string log = Path.Combine(box, "player.log");
+                    string args = $"-batchmode -nographics -job-worker-count 1 -logFile \"{log}\" -worksiteWorker \"{box}\" -worksiteParent {central.Id}";
+                    var player = Process.Start(new ProcessStartInfo(executable, args) {
+                        UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(executable)
+                    });
+                    players.Add(player ?? throw new IOException("Could not launch worksite worker."));
+                    boxes.Add(box);
+                }
+            }
+            catch { Dispose(); throw; }
+        }
+
+        public WorksiteRollout[] Collect(Settings settings, RunInfo info, string checkpoint, int version, int count, bool evaluate)
+        {
+            int next = -1;
+            var results = new WorksiteRollout[count];
+            using var cancelled = new CancellationTokenSource();
+            // One managed thread per active mailbox. A free worker immediately takes another
+            // job from this immutable snapshot. No Unity scene or physics object crosses threads.
+            Parallel.For(0, Math.Min(count, players.Count), slot =>
+            {
+                try
+                {
+                    int j;
+                    while ((j = Interlocked.Increment(ref next)) < count)
+                    {
+                        cancelled.Token.ThrowIfCancellationRequested();
+                        int ep = evaluate ? j + 1 : version + j + 1;
+                        var job = new WorksiteJob { stage = info.stage, version = version, episode = ep, evaluate = evaluate,
+                            seed = Seed(settings.seed, WorksiteJob.StageIndex(info.stage), ep, evaluate),
+                            seconds = settings.seconds, timeScale = settings.timeScale, policy = checkpoint,
+                            drive = info.drive, pivot = info.pivot, move = info.move, scoop = info.scoop, dump = info.dump };
+                        string box = boxes[slot];
+                        string result = Path.Combine(box, "result.bin");
+                        AtomicText(Path.Combine(box, "job.json"), JsonUtility.ToJson(job));
+                        var watch = Stopwatch.StartNew();
+                        while (!File.Exists(result))
+                        {
+                            cancelled.Token.ThrowIfCancellationRequested();
+                            string error = Path.Combine(box, "error.txt");
+                            if (File.Exists(error)) throw new IOException($"Worker {slot} failed: {File.ReadAllText(error)}");
+                            if (players[slot].HasExited || watch.Elapsed.TotalSeconds > Math.Max(600, settings.seconds * 8))
+                                throw new IOException($"Worker {slot} exited or timed out. See {Path.Combine(box, "player.log")}");
+                            Thread.Sleep(20);
+                        }
+                        WorksiteRollout.RetrySharing(() => results[j] = WorksiteRollout.Read(result, job));
+                        WorksiteRollout.RetrySharing(() => File.Delete(result));
+                    }
+                }
+                catch { cancelled.Cancel(); throw; }
+            });
+            return results;
+        }
+
+        public void Dispose()
+        {
+            foreach (string box in boxes) File.WriteAllText(Path.Combine(box, "stop"), "");
+            foreach (var player in players)
+            {
+                try
+                {
+                    if (!player.WaitForExit(3000))
+                    {
+                        player.Kill();
+                        player.WaitForExit(3000);
+                    }
+                }
+                catch (InvalidOperationException) { }
+                finally { player.Dispose(); }
+            }
+        }
+    }
+}

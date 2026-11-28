@@ -27,6 +27,33 @@ public sealed class ExcavationWorksite : MonoBehaviour
     int driveCommand, jointCommand, appliedDrive;
     readonly BucketPivotTraining.WorksitePivotObservations pivot = new();
     Vector3 lastTarget;
+    bool directBearing;
+
+    internal float BucketVolumeM3 => bucketVolumeM3;
+    internal Vector3 TravelTarget => travelTarget.position;
+
+    // Start a new physical episode; called exactly once, never between two skills of the same episode.
+    internal void BeginStage(int seed, bool navigation, bool straight, bool fixedBase)
+    {
+        if (!Map || !Rig) throw new InvalidOperationException("Wait for the worksite to start before creating a stage.");
+        keyboardControl = false;
+        directBearing = true;
+        ActiveLayoutSeed = seed;
+        SetCommand(StraightDriveTraining.Brake, BucketPivotArea.Hold);
+        appliedDrive = StraightDriveTraining.Brake;
+        Map.ResetStageLayout(seed, navigation, straight);
+        Map.ResetMachine();
+        if (fixedBase)
+        {
+            Rig.Chassis.isKinematic = true;
+            // Freeze the undercarriage and keep the upper swing velocity drive operable.
+            Map.Machine.Find("base_link").GetComponent<ArticulationBody>().immovable = true;
+        }
+        ResetObservationBaseline();
+        var target = Map.DigZone.center;
+        target.y = Map.SurfaceY(target);
+        SetTravelTarget(target);
+    }
 
     void Start()
     {
@@ -63,13 +90,14 @@ public sealed class ExcavationWorksite : MonoBehaviour
         if (delta.sqrMagnitude <= StraightDriveTraining.DistanceTolerance * StraightDriveTraining.DistanceTolerance)
             return Rig.Heading;
         float bearing = Mathf.Atan2(delta.x, delta.z) * Mathf.Rad2Deg;
+        if (directBearing) return bearing;
         return Mathf.Abs(Mathf.DeltaAngle(Rig.Heading, bearing)) > 90f ? bearing + 180f : bearing;
     }
 
     void ResetPivotReference()
     {
         lastTarget = travelTarget.position;
-        pivot.Begin(Rig, GoalYaw());
+        pivot.Begin(Rig, GoalYaw(), directBearing ? (Vector3?)lastTarget : null);
     }
 
     // A future controller can own the two commands with keyboardControl off in the Inspector.

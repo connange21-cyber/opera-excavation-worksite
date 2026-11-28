@@ -105,6 +105,27 @@ public static class DigFillSoilChecks
             soil.ResetTrainingEpisode();
             CheckVolumes(0, 0, "Episode reset");
             Near(GroundVolume(data), baseline, "Episode reset restored terrain", 0.00001);
+
+            // Mixed soil must preserve its A-origin fraction through a deposit, overlay and re-excavation.
+            var patch = typeof(SoilParticleSettings).GetMethod("ChangeTrainingPatch", BindingFlags.NonPublic | BindingFlags.Instance);
+            double Patch(Vector3 point, float volume, double aFraction, bool wasCarried)
+            {
+                var args = new object[] { point, volume, wasCarried, false, 0d, aFraction };
+                Require((bool)patch.Invoke(soil, args), "Source ledger patch rejected.");
+                return (double)args[4];
+            }
+            Patch(destination.center, amount, .75, true);
+            double retained = soil.TrainingRetainedCutSourceM3;
+            Near(retained, amount * .75, "A-origin fraction in B", .00007);
+            Patch(destination.center, amount, 0, false);
+            Near(Patch(destination.center, -amount, 0, false), 0, "Overburden is not A soil", .012);
+            Near(soil.TrainingRetainedCutSourceM3, retained, "A-origin underneath is still in B", .00007);
+            Near(Patch(destination.center, -amount, 0, false), .75, "Re-excavated B retains the A fraction", .012);
+            Near(soil.TrainingRetainedCutSourceM3, 0, "Re-excavation removes B credit", .00007);
+            Patch(source.center, amount, 0, true);
+            Near(Patch(source.center, -amount, 0, false), 0, "Foreign soil in A does not become A soil", .012);
+            soil.ResetTrainingEpisode();
+            Near(soil.TrainingRetainedCutSourceM3, 0, "Episode reset clears A-origin stock", .000001);
             Debug.Log("PASS DigFill signed cut and fill box volumes, boundaries, recomputed heights and episode reset.");
         }
         finally

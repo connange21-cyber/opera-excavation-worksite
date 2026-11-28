@@ -124,6 +124,30 @@ public sealed class DigFillTrainingMap : MonoBehaviour
             return;
         }
         SampleLayout(layoutSeed);
+        ApplyLayout();
+    }
+
+    // Navigation uses the real A/B surfaces, with level ground on the approach.
+    // The easy straight-drive map puts A on the track axis; later maps draw its bearing over 360°.
+    internal void ResetStageLayout(int seed, bool navigation, bool straight)
+    {
+        if (navigation)
+        {
+            var rng = new System.Random(seed);
+            float angle = straight ? rng.Next(2) * Mathf.PI : (float)rng.NextDouble() * 2f * Mathf.PI;
+            var direction = new Vector2(Mathf.Sin(angle), Mathf.Cos(angle));
+            float radius = Mathf.Lerp(5f, 8f, (float)rng.NextDouble());
+            var cut = direction * radius;
+            float side = rng.Next(2) == 0 ? 1f : -1f;
+            var fill = cut + side * new Vector2(direction.y, -direction.x) * 4.6f;
+            if (!TryLayout(cut, fill)) throw new InvalidOperationException("Navigation boxes overlap or leave the worksite.");
+        }
+        else SampleLayout(seed); // Both A and B are inside the reach of the stationary excavator.
+        ApplyLayout();
+    }
+
+    void ApplyLayout()
+    {
         Soil.ResetTrainingEpisode(DigZone, FillZone, BuildHeights());
         PositionOutline(cutOutline, DigZone);
         PositionOutline(fillOutline, FillZone);
