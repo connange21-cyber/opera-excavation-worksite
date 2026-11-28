@@ -70,7 +70,7 @@ $logs = [IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'Logs')).FullNa
 $id = [Guid]::NewGuid().ToString('N')
 $PlayerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PlayerPath)
 # An older player would train with different map, observation and action semantics.
-$buildId = 'worksite-v3-158x27-200ms-rear-pivot-joint95-100-r5'
+$buildId = 'worksite-v3-158x27-200ms-pivot-rear-contact-turn-v2-scoop-r6'
 $stamp = "$PlayerPath.worksite-version"
 $playerExists = Test-Path -LiteralPath $PlayerPath -PathType Leaf
 $currentPlayer = $playerExists -and (Test-Path -LiteralPath $stamp -PathType Leaf) -and

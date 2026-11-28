@@ -9,6 +9,7 @@ import subprocess
 WORKSITE_VERSION = 3
 EVALUATION_EPISODES = 100
 EVALUATION_RULE = "worksite-mean95-and-success95-of100-v1"
+PIVOT_EVALUATION_RULE = "worksite-mean95-and-success95-of100-pivot-rear-v2"
 STAGES = ("drive", "pivot", "move", "scoop", "dump")
 STEP_GROUP = dict(zip(STAGES, ("1", "2", "3", "4A", "4B")))
 FINAL_PHASE = dict(zip(STAGES, (2, 3, 1, 5, 2)))
@@ -16,6 +17,7 @@ FINAL_PHASE = dict(zip(STAGES, (2, 3, 1, 5, 2)))
 
 def passed_checkpoint(project, stage, phase):
     runs = project / "UserSettings" / "WorksiteRuns"
+    rule = PIVOT_EVALUATION_RULE if stage == "pivot" else EVALUATION_RULE
     # The trainer publishes a snapshot by renaming its .pending directory.
     histories = (path for path in runs.glob(f"*/{stage}/checkpoints/episode-*/run.json")
                  if path.parent.name.partition("-")[2].isdigit())
@@ -23,7 +25,7 @@ def passed_checkpoint(project, stage, phase):
         number = int(history.parent.name.partition("-")[2])
         info = json.loads(history.read_text(encoding="utf-8-sig"))
         passed = info.get("phasePassedAt") or []
-        if (info.get("worksiteVersion") != WORKSITE_VERSION or info.get("evaluationRule") != EVALUATION_RULE
+        if (info.get("worksiteVersion") != WORKSITE_VERSION or info.get("evaluationRule") != rule
                 or info.get("stage") != stage
                 or len(passed) < phase or passed[phase - 1] != number):
             continue
@@ -85,7 +87,8 @@ def prepare_phase(project, stage, phase, *, episodes, resume_from=None, drive=No
         info_path = path.with_name("run.json")
         if info_path.is_file():
             source_manifest = json.loads(info_path.read_text(encoding="utf-8-sig"))
-        if source_manifest.get("evaluationRule") != EVALUATION_RULE:
+        rule = PIVOT_EVALUATION_RULE if stage == "pivot" else EVALUATION_RULE
+        if source_manifest.get("evaluationRule") != rule:
             print("이전 평가 규격의 가중치와 누적 회차를 이어받습니다. 단계 통과 여부는 새 기준으로 다시 평가합니다.")
         command.extend(["-ResumeFrom", str(path)])
         print(f"이어받는 정책  {path}  (누적 {starting_episode:,}회)")

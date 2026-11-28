@@ -367,7 +367,7 @@ public sealed class BucketPivotTraining : MonoBehaviour
             // Target distance stays live. Track translation cannot count as a change in chassis orientation.
             float previousError = Mathf.Abs(state.SignedError);
             state.SignedError = Mathf.DeltaAngle(rig.Heading, referenceYaw);
-            bool supported = rig.FrontRaised && rig.BucketRearOnlySupported;
+            bool supported = rig.BucketRearOnlySupported;
             bool turnedOnRear = WorksiteStageEpisode.UpdateRearTurn(ref state.TurnOnBucket, Mathf.Abs(state.Offset),
                 previousError, Mathf.Abs(state.SignedError), supported && state.WasSupported);
             state.WasSupported = supported;

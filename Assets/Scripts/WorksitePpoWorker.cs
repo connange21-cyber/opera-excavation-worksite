@@ -25,6 +25,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
     float decisionIn, primitiveIn, totalReward;
     int selectedSkill;
     bool simulatedStep, creditLastTick, stopping, preview;
+    bool removeCompletedJob;
     double nextPoll;
     public bool Running => job != null && !stopping;
     public string Status { get; private set; } = "";
@@ -63,17 +64,35 @@ public sealed class WorksitePpoWorker : MonoBehaviour
                 Application.Quit(0);
                 return;
             }
-            if (job != null) return;
-            string queued = Path.Combine(mailbox, "job.json");
-            if (!File.Exists(queued)) return;
-            string active = Path.Combine(mailbox, "active.json");
-            // A Windows file lock can outlive the rename. Retry each file operation separately.
-            WorksiteRollout.RetrySharing(() => File.Move(queued, active));
-            string contents = null;
-            WorksiteRollout.RetrySharing(() => contents = File.ReadAllText(active));
-            StartEpisode(JsonUtility.FromJson<WorksiteJob>(contents));
+            if (job == null && TryTakeJob(out string json))
+                StartEpisode(JsonUtility.FromJson<WorksiteJob>(json));
         }
         catch (Exception error) { Fail(error); }
+    }
+
+    bool TryTakeJob(out string json)
+    {
+        json = null;
+        string active = Path.Combine(mailbox, "active.json");
+        try
+        {
+            if (removeCompletedJob)
+            {
+                File.Delete(active);
+                removeCompletedJob = false;
+            }
+            string queued = Path.Combine(mailbox, "job.json");
+            if (!File.Exists(queued)) return false;
+            // The trainer publishes a complete file. Read it before claiming it so a
+            // sharing violation leaves the assignment queued for the next idle poll.
+            json = WorksiteRollout.ReadSharedText(queued);
+            File.Move(queued, active);
+            return true;
+        }
+        catch (IOException error) when (WorksiteRollout.IsSharingViolation(error))
+        {
+            return false;
+        }
     }
 
     public void BeginPreview(WorksiteJob settings)
@@ -235,9 +254,9 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         Status = $"{job.stage} / {episode.PhaseName} / {episode.End} / reward {totalReward:F3} / phase score {episode.PhaseScore:P0}";
         if (!preview)
         {
-            WorksiteRollout.RetrySharing(() => File.Delete(Path.Combine(mailbox, "active.json")));
             WorksiteRollout.Write(Path.Combine(mailbox, "result.bin"), job, trajectory,
                 episode.Success, episode.End, episode.MetricsJson, totalReward);
+            removeCompletedJob = true;
             Time.timeScale = 0f;
             nextPoll = 0;
         }

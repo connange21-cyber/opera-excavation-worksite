@@ -1,9 +1,10 @@
 # The locked UnitySensors package includes an editor assembly in player builds.
 # Keep the adjustment and Unity's import cache in a dedicated build project.
 [CmdletBinding()]
-param()
+param([switch]$A3CTest)
 $ErrorActionPreference = 'Stop'
-$root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'Library/WorksitePlayerProject'))
+$cache = if ($A3CTest) { 'Library/WorksiteA3CTestProject' } else { 'Library/WorksitePlayerProject' }
+$root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $cache))
 $marker = Join-Path $root '.worksite-build-cache'
 if (Test-Path -LiteralPath $root) {
     if (!(Test-Path -LiteralPath $marker -PathType Leaf)) { throw "Unexpected build cache at $root" }

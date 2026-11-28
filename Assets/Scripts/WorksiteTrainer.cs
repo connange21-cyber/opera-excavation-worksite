@@ -15,7 +15,9 @@ public static class WorksiteTrainer
     const string PolicyName = "policy.bin";
     const int Milestone = 1000;
     const int EvaluationEpisodes = 100, PassPercent = 95;
-    const string EvaluationRule = "worksite-mean95-and-success95-of100-v1";
+    static string EvaluationRuleFor(string stage) => stage == "pivot"
+        ? "worksite-mean95-and-success95-of100-pivot-rear-v2"
+        : "worksite-mean95-and-success95-of100-v1";
     const string GateMetric = "mean_phase_score_and_success_rate";
 
     [Serializable]
@@ -106,11 +108,11 @@ public static class WorksiteTrainer
                 if (Directory.GetParent(Path.GetDirectoryName(resume))?.Name != "checkpoints")
                     resume = PinParent(suite, resume, settings.stage, prior, manifest);
                 else if (File.Exists(manifest))
-                    JsonUtility.FromJsonOverwrite(ReadSharedText(manifest), prior);
+                    JsonUtility.FromJsonOverwrite(WorksiteRollout.ReadSharedText(manifest), prior);
             }
             string[] sources = { settings.drive, settings.pivot, settings.move, settings.scoop, settings.dump };
             string[] inherited = { prior.drive, prior.pivot, prior.move, prior.scoop, prior.dump };
-            bool sameEvaluationRule = prior.evaluationRule == EvaluationRule;
+            bool sameEvaluationRule = prior.evaluationRule == EvaluationRuleFor(settings.stage);
             for (int i = 0; i < sources.Length; i++)
             {
                 // During automatic progression an earlier stage supplies its own immutable passed checkpoint.
@@ -140,7 +142,7 @@ public static class WorksiteTrainer
                 string[] phases = WorksiteJob.PhaseNames(stage);
                 info = new RunInfo { stage = stage, parentCheckpoint = resume, requestedCheckpoint = requested, startingEpisode = committed, settings = settings,
                     actionCount = WorksiteJob.Actions(stage),
-                    evaluationRule = EvaluationRule,
+                    evaluationRule = EvaluationRuleFor(stage),
                     phasePassedAt = resume.Length > 0 && sameEvaluationRule ? prior.phasePassedAt : null,
                     drive = sources[0], pivot = sources[1], move = sources[2], scoop = sources[3], dump = sources[4] };
                 RestorePhase(info, stage, committed, settings.phase);
@@ -260,19 +262,13 @@ public static class WorksiteTrainer
         info.phaseName = phases[info.phase - 1];
     }
 
-    static string ReadSharedText(string path)
-    {
-        using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
-        return reader.ReadToEnd();
-    }
-
     static string PinParent(string suite, string source, string stage, RunInfo prior, string manifest)
     {
         string directory = Directory.CreateDirectory(Path.Combine(suite, "parent")).FullName;
         string path = Path.Combine(directory, PolicyName);
         File.Copy(source, path);
         int cutoff = DigOnlyPpoPolicy.LoadWorksite(path, stage).Episodes;
-        if (File.Exists(manifest)) JsonUtility.FromJsonOverwrite(ReadSharedText(manifest), prior);
+        if (File.Exists(manifest)) JsonUtility.FromJsonOverwrite(WorksiteRollout.ReadSharedText(manifest), prior);
         prior.stage = stage;
         RestorePhase(prior, stage, cutoff, prior.settings?.phase ?? 0);
         string csv = Path.Combine(Path.GetDirectoryName(source), "episodes.csv");

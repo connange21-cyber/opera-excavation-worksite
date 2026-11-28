@@ -13,7 +13,7 @@ public sealed class WorksiteJob
     public static readonly string[] Stages = { "drive", "pivot", "move", "scoop", "dump" };
     static readonly string[] StepPrefixes = { "1", "2", "3", "4A", "4B" };
     static readonly string[][] Phases = {
-        new[] { "approach", "park" }, new[] { "lift", "turn", "land" }, new[] { "park" },
+        new[] { "approach", "park" }, new[] { "rear_contact", "turn", "land" }, new[] { "park" },
         new[] { "align", "cut", "load", "lift", "hold" }, new[] { "deposit", "deliver" }
     };
     public string stage, policy, drive, pivot, move, scoop, dump;
@@ -104,11 +104,19 @@ public sealed class WorksiteRollout
         RetrySharing(() => File.Move(path + ".tmp", path));
     }
 
+    internal static string ReadSharedText(string path)
+    {
+        using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        return reader.ReadToEnd();
+    }
+
+    internal static bool IsSharingViolation(IOException error) => (error.HResult & 0xffff) is 32 or 33 or 1175;
+
     internal static void RetrySharing(Action operation)
     {
         for (int attempt = 0; ; attempt++)
             try { operation(); return; }
-            catch (IOException e) when (attempt < 20 && (e.HResult & 0xffff) is 32 or 33 or 1175)
+            catch (IOException e) when (attempt < 20 && IsSharingViolation(e))
             { Thread.Sleep(25); }
     }
 
