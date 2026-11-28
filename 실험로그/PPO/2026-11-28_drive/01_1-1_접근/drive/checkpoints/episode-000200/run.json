@@ -1,0 +1,43 @@
+{
+    "stage": "drive",
+    "parentCheckpoint": "",
+    "requestedCheckpoint": "",
+    "drive": "",
+    "pivot": "",
+    "move": "",
+    "scoop": "",
+    "dump": "",
+    "startingEpisode": 0,
+    "observationCount": 158,
+    "worksiteVersion": 3,
+    "actionCount": 27,
+    "primitiveDecisionSeconds": 0.20000000298023224,
+    "phase": 1,
+    "phaseName": "approach",
+    "stepId": "1-1",
+    "evaluationRule": "worksite-mean95-and-success95-of100-v1",
+    "phasePassedAt": [
+        200,
+        0
+    ],
+    "settings": {
+        "project": "D:\\KangInha\\통합데이터분석\\기말프로젝트\\직진후진-version3",
+        "stage": "drive",
+        "resumeFrom": "",
+        "drive": "",
+        "pivot": "",
+        "move": "",
+        "scoop": "",
+        "dump": "",
+        "episodes": 10000,
+        "workers": 4,
+        "batchSize": 16,
+        "seed": 42,
+        "evalEvery": 200,
+        "evalEpisodes": 100,
+        "seconds": 60.0,
+        "timeScale": 100.0,
+        "autoAdvance": false,
+        "phase": 1
+    }
+}

@@ -1,0 +1,43 @@
+{
+    "stage": "drive",
+    "parentCheckpoint": "D:\\KangInha\\통합데이터분석\\기말프로젝트\\직진후진-version3\\UserSettings\\WorksiteRuns\\20261128-172357_1-1_drive_approach_seed42_c5a635e141aa485199caf3762eedb8ce\\drive\\checkpoints\\episode-000200\\policy.bin",
+    "requestedCheckpoint": "D:\\KangInha\\통합데이터분석\\기말프로젝트\\직진후진-version3\\UserSettings\\WorksiteRuns\\20261128-172357_1-1_drive_approach_seed42_c5a635e141aa485199caf3762eedb8ce\\drive\\checkpoints\\episode-000200\\policy.bin",
+    "drive": "",
+    "pivot": "",
+    "move": "",
+    "scoop": "",
+    "dump": "",
+    "startingEpisode": 200,
+    "observationCount": 158,
+    "worksiteVersion": 3,
+    "actionCount": 27,
+    "primitiveDecisionSeconds": 0.20000000298023224,
+    "phase": 2,
+    "phaseName": "park",
+    "stepId": "1-2",
+    "evaluationRule": "worksite-mean95-and-success95-of100-v1",
+    "phasePassedAt": [
+        200,
+        0
+    ],
+    "settings": {
+        "project": "D:\\KangInha\\통합데이터분석\\기말프로젝트\\직진후진-version3",
+        "stage": "drive",
+        "resumeFrom": "D:\\KangInha\\통합데이터분석\\기말프로젝트\\직진후진-version3\\UserSettings\\WorksiteRuns\\20261128-172357_1-1_drive_approach_seed42_c5a635e141aa485199caf3762eedb8ce\\drive\\checkpoints\\episode-000200\\policy.bin",
+        "drive": "",
+        "pivot": "",
+        "move": "",
+        "scoop": "",
+        "dump": "",
+        "episodes": 10000,
+        "workers": 4,
+        "batchSize": 16,
+        "seed": 42,
+        "evalEvery": 200,
+        "evalEpisodes": 100,
+        "seconds": 60.0,
+        "timeScale": 100.0,
+        "autoAdvance": false,
+        "phase": 2
+    }
+}
