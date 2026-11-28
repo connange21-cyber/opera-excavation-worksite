@@ -20,7 +20,10 @@ public sealed class BucketPivotArea : MonoBehaviour
     public int GroundedCount => grip.GroundedCount;
     public bool FrontRaised => !wheels[4].isGrounded && !wheels[5].isGrounded &&
                                wheels[0].isGrounded && wheels[1].isGrounded;
-    public bool BucketGrounded => floorContacts > 0;
+    public bool BucketGrounded => floorContacts.Count > 0;
+    public bool BucketRearGrounded => (floorFaces & FloorFace.Rear) != 0;
+    public bool BucketTeethGrounded => (floorFaces & FloorFace.Teeth) != 0;
+    public bool BucketRearOnlySupported => floorFaces == (FloorFace.Rear | FloorFace.UpwardLoad);
     public float Heading => Mathf.Atan2(Chassis.transform.forward.x, Chassis.transform.forward.z) * Mathf.Rad2Deg;
     public float FrontClearance => .5f * (WheelClearance(wheels[4]) + WheelClearance(wheels[5]));
     public float SwingCommand => joints[3].xDrive.targetVelocity / SwingRate;
@@ -33,7 +36,10 @@ public sealed class BucketPivotArea : MonoBehaviour
     Collider floor;
     DigFillTrainingMap soilMap;
     float floorHeight, swingHoldStiffness;
-    int floorContacts;
+    [Flags] enum FloorFace { None = 0, Rear = 1, Teeth = 2, Other = 4, UpwardLoad = 8 }
+    readonly Dictionary<Collider, FloorFace> floorContacts = new();
+    FloorFace floorFaces;
+    BucketRocks bucketGeometry;
 
     float WheelClearance(WheelCollider wheel)
     {
@@ -45,6 +51,7 @@ public sealed class BucketPivotArea : MonoBehaviour
     {
         var machine = map.Machine;
         var area = map.Bucket.Find("bucket_inner").gameObject.AddComponent<BucketPivotArea>();
+        area.bucketGeometry = area.GetComponent<BucketRocks>();
         area.Chassis = machine.GetComponent<Rigidbody>();
         area.tracks = map.Tracks;
         area.grip = machine.GetComponent<TrackGroundGrip>();
@@ -197,8 +204,48 @@ public sealed class BucketPivotArea : MonoBehaviour
         tracks.ReleaseParkingBrake = speed != 0f || (tracks.ReleaseParkingBrake && Mathf.Abs(JointVelocity(3)) > 1f);
     }
 
-    void OnCollisionEnter(Collision collision) { if (collision.collider == floor) floorContacts++; }
-    void OnCollisionExit(Collision collision) { if (collision.collider == floor) floorContacts = Mathf.Max(0, floorContacts - 1); }
+    void OnCollisionEnter(Collision collision) => ReadFloorContacts(collision);
+    void OnCollisionStay(Collision collision) => ReadFloorContacts(collision);
+
+    void ReadFloorContacts(Collision collision)
+    {
+        if (collision.collider != floor) return;
+        FloorFace faces = FloorFace.None;
+        if (bucketGeometry)
+        {
+            for (int i = 0; i < collision.contactCount; i++)
+            {
+                ContactPoint contact = collision.GetContact(i);
+                if (bucketGeometry.IsLoadingPoint(contact.point)) faces |= FloorFace.Teeth;
+                else if (bucketGeometry.IsRearContact(contact.point, contact.normal))
+                {
+                    faces |= FloorFace.Rear;
+                    if (contact.normal.y > .35f && Mathf.Abs(collision.impulse.y) > .001f)
+                        faces |= FloorFace.UpwardLoad;
+                }
+                else faces |= FloorFace.Other;
+            }
+        }
+        floorContacts[collision.thisCollider] = faces;
+        CombineFloorFaces();
+    }
+
+    void OnCollisionExit(Collision collision)
+    {
+        if (collision.collider == floor && floorContacts.Remove(collision.thisCollider)) CombineFloorFaces();
+    }
+
+    void CombineFloorFaces()
+    {
+        floorFaces = FloorFace.None;
+        foreach (FloorFace faces in floorContacts.Values) floorFaces |= faces;
+    }
+
+    void OnDisable()
+    {
+        floorContacts.Clear();
+        floorFaces = FloorFace.None;
+    }
 
     public void Dispose()
     {

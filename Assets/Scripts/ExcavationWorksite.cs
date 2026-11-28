@@ -28,6 +28,7 @@ public sealed class ExcavationWorksite : MonoBehaviour
     readonly BucketPivotTraining.WorksitePivotObservations pivot = new();
     Vector3 lastTarget;
     bool directBearing;
+    bool showPivotContacts;
 
     internal float BucketVolumeM3 => bucketVolumeM3;
     internal Vector3 TravelTarget => travelTarget.position;
@@ -38,6 +39,7 @@ public sealed class ExcavationWorksite : MonoBehaviour
     {
         if (!Map || !Rig) throw new InvalidOperationException("Wait for the worksite to start before creating a stage.");
         keyboardControl = manual;
+        showPivotContacts = stage == "pivot";
         directBearing = true;
         ActiveLayoutSeed = seed;
         SetCommand(StraightDriveTraining.Brake, BucketPivotArea.Hold);
@@ -175,7 +177,7 @@ public sealed class ExcavationWorksite : MonoBehaviour
         goal.y = Rig.Chassis.position.y;
         StraightDriveTraining.Observe(Rig.Chassis, goal, GoalYaw(), previousDriveAction, values);
         pivot.Copy(values, StraightDriveTraining.ObservationCount);
-        float load = Map.VirtualGoal ? 0f : Map.Soil.TrainingPayloadM3();
+        float load = Map.Soil.TrainingPayloadM3(); // Physical payload also exists on a flat navigation map.
         DigFillTrainingAgent.WriteObservations(Map, values, DigOffset, load / bucketVolumeM3,
             Map.VirtualGoal ? 0f : DigFillTrainingAgent.NormalizeVolume(Map.Soil.TerrainFillVolume - baselineFill, bucketVolumeM3),
             Map.VirtualGoal ? 0f : DigFillTrainingAgent.NormalizeVolume(Map.Soil.TerrainCutVolume - baselineCut, bucketVolumeM3),
@@ -211,8 +213,8 @@ public sealed class ExcavationWorksite : MonoBehaviour
     void UpdateDisplay()
     {
         payloadLitres = Map.Soil.TrainingPayloadM3() * 1000f;
-        cutLitres = (float)Map.Soil.TrainingCutRemainingM3 * 1000f;
-        fillLitres = (float)Map.Soil.TrainingFillRemainingM3 * 1000f;
+        cutLitres = Map.VirtualGoal ? 0f : (float)Map.Soil.TrainingCutRemainingM3 * 1000f;
+        fillLitres = Map.VirtualGoal ? 0f : (float)Map.Soil.TrainingFillRemainingM3 * 1000f;
     }
 
     void OnGUI()
@@ -226,6 +228,8 @@ public sealed class ExcavationWorksite : MonoBehaviour
             GUILayout.Label("관절 − / +    붐 Q / A    암 W / S    버킷 E / D");
         }
         GUILayout.Label($"통합 관측 {ObservationCount}개   |   배치 시드 {ActiveLayoutSeed}");
+        if (showPivotContacts)
+            GUILayout.Label($"뒷면 접촉 {(Rig.BucketRearGrounded ? "●" : "○")}   날 접촉 {(Rig.BucketTeethGrounded ? "●" : "○")}   뒷면 단독 지지 {(Rig.BucketRearOnlySupported ? "●" : "○")}");
         GUILayout.EndArea();
     }
 

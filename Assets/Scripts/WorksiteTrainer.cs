@@ -14,12 +14,15 @@ public static class WorksiteTrainer
 {
     const string PolicyName = "policy.bin";
     const int Milestone = 1000;
+    const int EvaluationEpisodes = 100, PassPercent = 95;
+    const string EvaluationRule = "worksite-mean95-and-success95-of100-v1";
+    const string GateMetric = "mean_phase_score_and_success_rate";
 
     [Serializable]
     sealed class Settings
     {
         public string project, stage = "drive", resumeFrom, drive, pivot, move, scoop, dump;
-        public int episodes = 10000, workers = 4, batchSize = 16, seed = 42, evalEvery = 200, evalEpisodes = 20;
+        public int episodes = 10000, workers = 4, batchSize = 16, seed = 42, evalEvery = 200, evalEpisodes = EvaluationEpisodes;
         public float seconds = 60, timeScale = 100;
         public bool autoAdvance;
         public int phase; // 0 follows the curriculum; a positive index trains only the selected component.
@@ -34,6 +37,7 @@ public static class WorksiteTrainer
         public float primitiveDecisionSeconds = WorksiteJob.PrimitiveDecisionSeconds;
         public int phase;
         public string phaseName, stepId;
+        public string evaluationRule; // Absent in checkpoints certified under the older 80% rule.
         // One cumulative policy episode per mastered reward component (zero = not yet mastered).
         public int[] phasePassedAt;
         public Settings settings;
@@ -75,9 +79,11 @@ public static class WorksiteTrainer
         bool singlePhase = settings.phase != 0;
         if (singlePhase && settings.autoAdvance)
             throw new ArgumentException("Choose a single phase or AutoAdvance.");
+        if (settings.evalEpisodes != EvaluationEpisodes)
+            throw new ArgumentException($"Worksite promotion uses exactly {EvaluationEpisodes} evaluation episodes.");
         if (string.IsNullOrWhiteSpace(settings.project) || !Directory.Exists(settings.project) ||
             settings.episodes < 1 || settings.workers < 1 || settings.batchSize < 1 ||
-            settings.evalEpisodes < 1 || settings.evalEvery < 1 || !float.IsFinite(settings.seconds) ||
+            settings.evalEvery < 1 || !float.IsFinite(settings.seconds) ||
             settings.seconds <= 0 || !float.IsFinite(settings.timeScale) || settings.timeScale <= 0 || settings.timeScale > 100)
             throw new ArgumentException("Invalid project, episode, worker, batch, evaluation or timing setting.");
         string selected = singlePhase ? $"_{WorksiteJob.StepId(settings.stage, settings.phase)}_{settings.stage}_{stagePhases[settings.phase - 1]}" : "";
@@ -133,7 +139,8 @@ public static class WorksiteTrainer
                 string[] phases = WorksiteJob.PhaseNames(stage);
                 info = new RunInfo { stage = stage, parentCheckpoint = resume, requestedCheckpoint = requested, startingEpisode = committed, settings = settings,
                     actionCount = WorksiteJob.Actions(stage),
-                    phasePassedAt = resume.Length > 0 ? prior.phasePassedAt : null,
+                    evaluationRule = EvaluationRule,
+                    phasePassedAt = resume.Length > 0 && prior.evaluationRule == EvaluationRule ? prior.phasePassedAt : null,
                     drive = sources[0], pivot = sources[1], move = sources[2], scoop = sources[3], dump = sources[4] };
                 RestorePhase(info, stage, committed, settings.phase);
                 // Repeating or revisiting an earlier step starts a new branch of this policy.
@@ -149,8 +156,8 @@ public static class WorksiteTrainer
                 string csv = Path.Combine(directory, "episodes.csv");
                 Debug.Log($"WORKSITE CSV {csv}");
                 using var episodes = NewCsv(csv,
-                    "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg");
-                using var evaluations = NewCsv(Path.Combine(directory, "evaluations.csv"), "episode,successes,trials,success_rate,passed,phase,phase_name,mean_phase_score,step_id,gate_metric");
+                    "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg,pivot_rear_contact,pivot_edge_contacts,pivot_rear_contact_reward,pivot_edge_penalty");
+                using var evaluations = NewCsv(Path.Combine(directory, "evaluations.csv"), "episode,successes,trials,success_rate,passed,phase,phase_name,mean_phase_score,step_id,gate_metric,gate_threshold");
                 bool paused = false;
                 while (committed < settings.episodes && !passed)
                 {
@@ -176,14 +183,11 @@ public static class WorksiteTrainer
                         var tests = pool.Collect(settings, info, checkpoint, committed, settings.evalEpisodes, true);
                         int successes = tests.Count(r => r.success);
                         double score = tests.Average(r => (double)r.metrics.phase_score);
-                        // For 1-1, a near miss earns shaping reward but never counts as an arrival.
-                        bool requireArrival = stage == "drive" && info.phase == 1;
-                        string gateMetric = requireArrival ? "success_rate" : "mean_phase_score";
-                        promoted = requireArrival ? successes * 5L >= tests.Length * 4L : score >= .80 - 1e-7;
+                        promoted = PassesEvaluation(tests.Length, successes, score);
                         evaluations.WriteLine(FormattableString.Invariant(
-                            $"{committed},{successes},{tests.Length},{(double)successes / tests.Length:R},{(promoted ? 1 : 0)},{info.phase},{info.phaseName},{score:R},{info.stepId},{gateMetric}"));
+                            $"{committed},{successes},{tests.Length},{(double)successes / tests.Length:R},{(promoted ? 1 : 0)},{info.phase},{info.phaseName},{score:R},{info.stepId},{GateMetric},{PassPercent / 100d:R}"));
                         evaluations.Flush();
-                        Debug.Log($"WORKSITE EVAL {info.stepId} {stage}/{info.phaseName} episode={committed} mean_score={score:P1} successes={successes}/{tests.Length} gate={gateMetric} passed={promoted}");
+                        Debug.Log($"WORKSITE EVAL {info.stepId} {stage}/{info.phaseName} episode={committed} mean_score={score:P1} successes={successes}/{tests.Length} gate={GateMetric} threshold={PassPercent}% passed={promoted}");
                         if (promoted)
                         {
                             info.phasePassedAt[info.phase - 1] = committed;
@@ -215,6 +219,13 @@ public static class WorksiteTrainer
             Signal(suite, "failed", info ?? new RunInfo { stage = stage }, committed, e.GetBaseException().Message);
             throw;
         }
+    }
+
+    static bool PassesEvaluation(int trials, int successes, double meanScore)
+    {
+        if (trials != EvaluationEpisodes) throw new ArgumentException("An incomplete evaluation cannot certify a phase.");
+        // Individual phase scores are stored as floats, including the exact boundary as 0.95f.
+        return successes >= EvaluationEpisodes * PassPercent / 100 && meanScore >= PassPercent / 100f;
     }
 
     static void Require(string path, string stage)
@@ -298,7 +309,7 @@ public static class WorksiteTrainer
         var m = r.metrics;
         string reason = "\"" + r.end.Replace("\"", "\"\"") + "\"";
         writer.WriteLine(FormattableString.Invariant(
-            $"{episode},{r.totalReward:R},{(r.success ? 1 : 0)},{reason},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},{info.phase},{info.phaseName},{m.phase_score:R},{info.stepId},{layoutSeed},{m.initial_distance_m:R},{m.initial_bearing_deg:R}"));
+            $"{episode},{r.totalReward:R},{(r.success ? 1 : 0)},{reason},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},{info.phase},{info.phaseName},{m.phase_score:R},{info.stepId},{layoutSeed},{m.initial_distance_m:R},{m.initial_bearing_deg:R},{(m.pivot_rear_contact ? 1 : 0)},{m.pivot_edge_contacts},{m.pivot_rear_contact_reward:R},{m.pivot_edge_penalty:R}"));
     }
 
     static string Snapshot(string directory, int episode)

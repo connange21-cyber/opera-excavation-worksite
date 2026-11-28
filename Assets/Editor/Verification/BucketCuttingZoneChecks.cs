@@ -70,6 +70,17 @@ public static class BucketCuttingZoneChecks
                 "A rotated and translated rear wall must remain blocked.");
             Require(!probe.IsCuttingPoint(frame.TransformPoint(new Vector3(0.6f, 1.1f, 0))),
                 "Contacts outside the cutting width must remain blocked.");
+            Vector3 Inward(Vector3 local) => frame.worldToLocalMatrix.transpose.MultiplyVector(local).normalized;
+            Vector3 heel = frame.TransformPoint(new Vector3(0f, .46f, -.777f));
+            Require(probe.IsRearContact(heel, Inward(Vector3.forward)),
+                "A terrain contact on the measured rear heel must count after rotation and scaling.");
+            Require(probe.IsRearContact(frame.TransformPoint(new Vector3(.32f,.87f,-.487f)), Inward(new Vector3(0,-1,1))),
+                "The sloping rear plate behind the teeth must also count.");
+            Require(!probe.IsRearContact(frame.TransformPoint(new Vector3(0,1.23f,0)), Inward(Vector3.forward)) &&
+                    !probe.IsRearContact(frame.TransformPoint(new Vector3(0,.60f,-.075f)), Inward(Vector3.forward)),
+                "Teeth and the convex face over the empty mouth must not count as rear contact.");
+            Require(!probe.IsRearContact(frame.TransformPoint(new Vector3(.34f,.46f,-.777f)), Inward(Vector3.left)),
+                "Side loading at the rear rim must not count as rear support.");
             probe.restrictToCuttingZone = false;
             Require(probe.IsCuttingPoint(frame.TransformPoint(new Vector3(0, 0.35f, -0.6f))),
                 "Unconfigured machine prefabs must keep their existing behavior.");

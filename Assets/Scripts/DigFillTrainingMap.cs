@@ -189,8 +189,9 @@ public sealed class DigFillTrainingMap : MonoBehaviour
     void SetTerrainProfile(bool virtualGoal)
     {
         VirtualGoal = virtualGoal;
-        // Keep the solid contact collider for bucket-supported turns, with no material conversion.
-        Soil.enable = !virtualGoal;
+        // A virtual destination changes the starting heightmap and job markers only.
+        // The ZX120 cutting teeth can excavate level ground just as on the cut/fill map.
+        Soil.enable = true;
         moundRadius = MoundRadius;
         pitRadius = PitRadius;
         moundHeight = pitDepth = 1f;

@@ -7,6 +7,8 @@ import subprocess
 
 
 WORKSITE_VERSION = 3
+EVALUATION_EPISODES = 100
+EVALUATION_RULE = "worksite-mean95-and-success95-of100-v1"
 STAGES = ("drive", "pivot", "move", "scoop", "dump")
 STEP_GROUP = dict(zip(STAGES, ("1", "2", "3", "4A", "4B")))
 FINAL_PHASE = dict(zip(STAGES, (2, 3, 1, 5, 2)))
@@ -21,14 +23,15 @@ def passed_checkpoint(project, stage, phase):
         number = int(history.parent.name.partition("-")[2])
         info = json.loads(history.read_text(encoding="utf-8-sig"))
         passed = info.get("phasePassedAt") or []
-        if (info.get("worksiteVersion") != WORKSITE_VERSION or info.get("stage") != stage
+        if (info.get("worksiteVersion") != WORKSITE_VERSION or info.get("evaluationRule") != EVALUATION_RULE
+                or info.get("stage") != stage
                 or len(passed) < phase or passed[phase - 1] != number):
             continue
         policy = history.with_name("policy.bin")
         if policy.is_file() and history.with_name("episodes.csv").is_file():
             return policy
     raise FileNotFoundError(
-        f"version3 {STEP_GROUP[stage]}-{phase} 통과 체크포인트가 없습니다. 이전 단계를 실행하거나 "
+        f"version3 {STEP_GROUP[stage]}-{phase}에 현재 100판 평가 기준으로 통과한 체크포인트가 없습니다. 이전 단계를 실행하거나 "
         f"설정 셀에 직접 policy.bin 경로를 지정하세요.\n검색 폴더  {runs}"
     )
 
@@ -51,7 +54,7 @@ def checkpoint_info(project, value, stage):
 
 def prepare_phase(project, stage, phase, *, episodes, resume_from=None, drive=None,
                   pivot=None, scoop=None, workers=4, batch_size=16, seconds=60,
-                  time_scale=100, seed=42, eval_every=200, eval_episodes=20, rebuild=False):
+                  time_scale=100, seed=42, eval_every=200, eval_episodes=EVALUATION_EPISODES, rebuild=False):
     """Resolve all inputs now so the training cell uses exactly the files shown here."""
     project = Path(project).resolve()
     launcher = project / "Train-WorksitePPO.ps1"
@@ -59,6 +62,9 @@ def prepare_phase(project, stage, phase, *, episodes, resume_from=None, drive=No
         raise FileNotFoundError(f"프로젝트 폴더를 확인하세요.\n{launcher}")
     if stage not in STAGES or not 1 <= phase <= FINAL_PHASE[stage]:
         raise ValueError(f"지원하지 않는 학습 단계입니다. {stage}/{phase}")
+    if eval_episodes != EVALUATION_EPISODES:
+        raise ValueError(f"현재 단계 통과 평가는 {EVALUATION_EPISODES}판입니다. 노트북 설정 셀에서 "
+                         f"EVAL_EPISODES = {EVALUATION_EPISODES}으로 바꾼 뒤 다시 실행하세요.")
     command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File", str(launcher),
                "-Stage", stage, "-Phase", str(phase), "-Episodes", str(episodes), "-Workers", str(workers),
                "-BatchSize", str(batch_size), "-EpisodeSeconds", str(seconds), "-TimeScale", str(time_scale),
@@ -79,6 +85,8 @@ def prepare_phase(project, stage, phase, *, episodes, resume_from=None, drive=No
         info_path = path.with_name("run.json")
         if info_path.is_file():
             source_manifest = json.loads(info_path.read_text(encoding="utf-8-sig"))
+        if source_manifest.get("evaluationRule") != EVALUATION_RULE:
+            print("이전 평가 규격의 가중치와 누적 회차를 이어받습니다. 단계 통과 여부는 새 기준으로 다시 평가합니다.")
         command.extend(["-ResumeFrom", str(path)])
         print(f"이어받는 정책  {path}  (누적 {starting_episode:,}회)")
     else:
@@ -89,16 +97,17 @@ def prepare_phase(project, stage, phase, *, episodes, resume_from=None, drive=No
     dependencies = {"move": {"drive": drive, "pivot": pivot}, "dump": {"scoop": scoop}}
     for child, value in dependencies.get(stage, {}).items():
         if value == "passed":
-            # A resumed manager keeps the same frozen children, even if another run has since passed.
-            value = source_manifest.get(child) or passed_checkpoint(project, child, FINAL_PHASE[child])
+            # A resumed manager keeps its frozen children only for a matching evaluation rule.
+            inherited = source_manifest.get(child) if source_manifest.get("evaluationRule") == EVALUATION_RULE else None
+            value = inherited or passed_checkpoint(project, child, FINAL_PHASE[child])
         if value is None:
             raise ValueError(f"{child.upper()}에 'passed' 또는 해당 정책 파일 경로를 지정하세요.")
         child_path, child_episode = checkpoint_info(project, value, child)
         command.extend(["-" + child.capitalize(), str(child_path)])
         print(f"고정 {child} 정책  {child_path}  (누적 {child_episode:,}회)")
     print(f"학습 회차  {starting_episode + 1:,}~{episodes:,} | 워커 {workers} | 배속 {time_scale}배")
-    metric = "차체 도달 성공률" if (stage, phase) == ("drive", 1) else "선택 항목 평균 달성도"
-    print(f"평가  매 {eval_every}회 및 상한에서 {eval_episodes}판 | {metric} 80% 이상에서 통과")
+    print(f"평가  매 {eval_every}회 및 상한에서 독립 평가 {EVALUATION_EPISODES}판 | "
+          "평균 단계 달성도 95% 이상이고 실제 성공도 95판 이상이면 통과")
     return command
 
 

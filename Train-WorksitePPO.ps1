@@ -8,7 +8,7 @@ param(
     [ValidateRange(1, 100)] [int]$TimeScale = 100,
     [int]$Seed = 42,
     [ValidateRange(1, 1000000)] [int]$EvalEvery = 200,
-    [ValidateRange(1, 10000)] [int]$EvalEpisodes = 20,
+    [ValidateSet(100)] [int]$EvalEpisodes = 100,
     [switch]$AutoAdvance,
     [string]$ResumeFrom, [string]$Drive, [string]$Pivot, [string]$Scoop,
     [switch]$BuildOnly, [switch]$Rebuild,
@@ -70,7 +70,7 @@ $logs = [IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'Logs')).FullNa
 $id = [Guid]::NewGuid().ToString('N')
 $PlayerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PlayerPath)
 # An older player would train with different map, observation and action semantics.
-$buildId = 'worksite-v3-158x27-200ms'
+$buildId = 'worksite-v3-158x27-200ms-rear-pivot-joint95-100'
 $stamp = "$PlayerPath.worksite-version"
 $playerExists = Test-Path -LiteralPath $PlayerPath -PathType Leaf
 $currentPlayer = $playerExists -and (Test-Path -LiteralPath $stamp -PathType Leaf) -and

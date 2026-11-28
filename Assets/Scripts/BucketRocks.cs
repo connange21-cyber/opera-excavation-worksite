@@ -31,6 +31,32 @@ public class BucketRocks : MonoBehaviour
         return false;
     }
 
+    // The rear silhouette of the ZX120 convex bucket hull, measured in the prefab cutting frame (y,z metres).
+    // Stop before the hinge and the tooth-end of the plate. Side and mouth contacts must not count as rear support.
+    static readonly Vector2[] RearProfile = {
+        new(-.145f,-.417f), new(.232f,-.710f), new(.387f,-.776f), new(.535f,-.766f),
+        new(.668f,-.703f), new(.715f,-.650f), new(.96f,-.350f)
+    };
+
+    public bool IsRearContact(Vector3 worldPoint, Vector3 groundNormal)
+    {
+        var frame = cuttingFrame ? cuttingFrame : transform;
+        Vector3 p = frame.InverseTransformPoint(worldPoint);
+        if (p.y < RearProfile[0].x || p.y > RearProfile[RearProfile.Length - 1].x ||
+            Mathf.Abs(p.x) > .37f) return false;
+        Vector3 inward = frame.localToWorldMatrix.transpose.MultiplyVector(groundNormal).normalized;
+        if (inward.z < .35f || Mathf.Abs(inward.x) > .70f) return false;
+        for (int i = 1; i < RearProfile.Length; i++)
+        {
+            Vector2 a = RearProfile[i - 1], b = RearProfile[i];
+            if (p.y > b.x) continue;
+            float shellZ = Mathf.Lerp(a.y, b.y, (p.y - a.x) / (b.x - a.x));
+            // Contact offsets, convex cooking and the rounded rear corners move the reported point slightly.
+            return Mathf.Abs(p.z - shellZ) <= .065f;
+        }
+        return false;
+    }
+
     private void Start()
     {
         if (!soil) soil = SoilParticleSettings.instance;
