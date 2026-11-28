@@ -9,8 +9,12 @@ public sealed class WorksiteJob
 {
     public const int Inputs = 158, MoveIndex = 2;
     public static readonly string[] Stages = { "drive", "pivot", "move", "scoop", "dump" };
+    static readonly string[][] Phases = {
+        new[] { "approach", "park" }, new[] { "lift", "turn", "land" }, new[] { "park" },
+        new[] { "align", "cut", "load", "lift", "hold" }, new[] { "deposit", "deliver" }
+    };
     public string stage, policy, drive, pivot, move, scoop, dump;
-    public int episode, seed, version;
+    public int episode, seed, version, phase;
     public float seconds, timeScale = 100f;
     public bool evaluate;
 
@@ -25,19 +29,22 @@ public sealed class WorksiteJob
     {
         0 => 3, MoveIndex => 2, _ => 9
     };
+
+    public static string[] PhaseNames(string stage) => Phases[StageIndex(stage)];
 }
 
 [Serializable]
 public sealed class WorksiteRolloutMetrics
 {
     public float distance_m, bearing_error_deg, payload_a_m3, deposited_a_m3, cut_m3, peak_lift_m, start_dump_load_m3, elapsed_s;
+    public float phase_score;
 }
 
 // Each trajectory identifies its behavior policy and unique job. The trainer accepts only
 // results matching its outstanding assignment, then updates after the whole batch arrives.
 public sealed class WorksiteRollout
 {
-    const int Format = 0x31525357;
+    const int Format = 0x32525357;
     public List<DigOnlyPpoPolicy.Step> steps;
     public bool success;
     public string end;
@@ -52,6 +59,7 @@ public sealed class WorksiteRollout
             w.Write(Format);
             w.Write(job.stage);
             w.Write(job.version);
+            w.Write(job.phase);
             w.Write(job.episode);
             w.Write(job.seed);
             w.Write(job.evaluate);
@@ -94,7 +102,7 @@ public sealed class WorksiteRollout
     public static WorksiteRollout Read(string path, WorksiteJob job)
     {
         using var r = new BinaryReader(File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
-        if (r.ReadInt32() != Format || r.ReadString() != job.stage || r.ReadInt32() != job.version ||
+        if (r.ReadInt32() != Format || r.ReadString() != job.stage || r.ReadInt32() != job.version || r.ReadInt32() != job.phase ||
             r.ReadInt32() != job.episode || r.ReadInt32() != job.seed || r.ReadBoolean() != job.evaluate)
             throw new InvalidDataException($"Wrong stage, episode or policy version for {path}.");
         var result = new WorksiteRollout {
@@ -104,7 +112,8 @@ public sealed class WorksiteRollout
         int count = r.ReadInt32();
         long bytes = (long)count * (WorksiteJob.Inputs + 5) * sizeof(float);
         if (count < 0 || bytes != r.BaseStream.Length - r.BaseStream.Position || string.IsNullOrEmpty(result.end) ||
-            result.metrics == null || (!job.evaluate && count == 0 &&
+            result.metrics == null || !float.IsFinite(result.metrics.phase_score) ||
+            result.metrics.phase_score < 0 || result.metrics.phase_score > 1 || (!job.evaluate && count == 0 &&
                 (job.stage != "dump" || result.success || (result.end != "setup_timeout" && result.end != "setup_unstable"))))
             throw new InvalidDataException($"Incomplete or invalid trajectory for {path}.");
         result.steps = new List<DigOnlyPpoPolicy.Step>(count);

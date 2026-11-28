@@ -10,4 +10,6 @@ Unity Hub에서 프로젝트 폴더를 열고 Unity **6000.6.9f1**로 `Assets/Sc
 
 `ExcavationWorksite`는 통합 PPO 학습 전의 수동 조작 기준 씬입니다. 관측 구현은 `Assets/Scripts/ExcavationWorksite.cs`, 구동 명령은 `Assets/Scripts/BucketPivotArea.cs`에 있습니다.
 
+같은 씬에서 직진·회전·굴착·성토를 순서대로 학습할 수 있습니다. 정책별 보상 순서, 80% 통과 기준, 체크포인트 재개 방법과 변경 내역은 [통합 작업장 PPO](Worksite-PPO.md)에 정리했습니다.
+
 이 프로젝트는 [PWRI OperaSim-PhysX](https://github.com/pwri-opera/OperaSim-PhysX)에서 시작했습니다. upstream 기준 커밋은 `79fea2a6563d65c92454db74f6f81b55f2c3f0ff`입니다. 라이선스는 `LICENSE`를 참고하세요.

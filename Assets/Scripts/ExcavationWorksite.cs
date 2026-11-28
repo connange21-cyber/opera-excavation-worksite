@@ -33,7 +33,7 @@ public sealed class ExcavationWorksite : MonoBehaviour
     internal Vector3 TravelTarget => travelTarget.position;
 
     // Start a new physical episode; called exactly once, never between two skills of the same episode.
-    internal void BeginStage(int seed, bool navigation, bool straight, bool fixedBase)
+    internal void BeginStage(int seed, bool navigation, bool straight)
     {
         if (!Map || !Rig) throw new InvalidOperationException("Wait for the worksite to start before creating a stage.");
         keyboardControl = false;
@@ -43,12 +43,11 @@ public sealed class ExcavationWorksite : MonoBehaviour
         appliedDrive = StraightDriveTraining.Brake;
         Map.ResetStageLayout(seed, navigation, straight);
         Map.ResetMachine();
-        if (fixedBase)
-        {
-            Rig.Chassis.isKinematic = true;
-            // Freeze the undercarriage and keep the upper swing velocity drive operable.
-            Map.Machine.Find("base_link").GetComponent<ArticulationBody>().immovable = true;
-        }
+        // Every skill starts with the same dynamic rig used at a combined handoff.
+        // Neutral tracks still use the ordinary wheel-contact brake and release it on swing.
+        if (Rig.Chassis.isKinematic || Map.Machine.Find("base_link").GetComponent<ArticulationBody>().immovable ||
+            Rig.Chassis.constraints != RigidbodyConstraints.None)
+            throw new InvalidOperationException("Worksite policies require a free chassis and movable articulation root.");
         ResetObservationBaseline();
         var target = Map.DigZone.center;
         target.y = Map.SurfaceY(target);

@@ -105,13 +105,13 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         }
         // Terrain randomness and action sampling are per episode, independent of worker assignment.
         UnityEngine.Random.InitState(settings.seed);
-        episode = new WorksiteStageEpisode(site, settings.stage, settings.seed, settings.seconds);
+        episode = new WorksiteStageEpisode(site, settings.stage, settings.seed, settings.seconds, settings.phase);
         job = settings;
         trajectory.Clear();
         lastChoice = null;
         totalReward = decisionIn = primitiveIn = 0;
         simulatedStep = creditLastTick = false;
-        Status = settings.stage;
+        Status = combined ? "combined" : settings.stage + " / " + episode.PhaseName;
         if (combined) SelectSkill("move");
         // Keep the original 0.02 s PhysX timestep. Permit several simulated seconds per
         // render frame at 100x; the default 0.33 s cap otherwise discards clock time.
@@ -227,7 +227,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
     void Finish()
     {
         episode.Apply(StraightDriveTraining.Brake, 0);
-        Status = $"{job.stage} / {episode.End} / reward {totalReward:F3}";
+        Status = $"{job.stage} / {episode.PhaseName} / {episode.End} / reward {totalReward:F3} / phase score {episode.PhaseScore:P0}";
         if (!preview)
         {
             File.Delete(Path.Combine(mailbox, "active.json"));

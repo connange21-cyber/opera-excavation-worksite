@@ -16,6 +16,7 @@ param(
     [string]$PlayerPath
 )
 $ErrorActionPreference = 'Stop'
+$customPlayer = [bool]$PlayerPath
 if (!$PlayerPath) { $PlayerPath = Join-Path $PSScriptRoot 'Builds/WorksitePPO/WorksitePpoPlayer.exe' }
 if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
 
@@ -64,7 +65,16 @@ function Run-Unity([string]$Exe, [string[]]$Arguments, [string]$Log) {
 $logs = [IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'Logs')).FullName
 $id = [Guid]::NewGuid().ToString('N')
 $PlayerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PlayerPath)
-if ($Rebuild -or $BuildOnly -or !(Test-Path -LiteralPath $PlayerPath -PathType Leaf)) {
+# Old standalone players accept the same CLI but silently run the fixed-chassis rewards.
+$buildId = 'reward-curriculum-free-chassis-v1'
+$stamp = "$PlayerPath.worksite-version"
+$playerExists = Test-Path -LiteralPath $PlayerPath -PathType Leaf
+$currentPlayer = $playerExists -and (Test-Path -LiteralPath $stamp -PathType Leaf) -and
+    ([IO.File]::ReadAllText($stamp).Trim() -eq $buildId)
+if ($customPlayer -and $playerExists -and !$currentPlayer -and !$Rebuild -and !$BuildOnly) {
+    throw "Cannot verify this custom player for the current curriculum. Use -Rebuild or copy its matching .worksite-version file. $PlayerPath"
+}
+if ($Rebuild -or $BuildOnly -or !$currentPlayer) {
     if (!$UnityPath) {
         $version = (Select-String -LiteralPath (Join-Path $PSScriptRoot 'ProjectSettings/ProjectVersion.txt') -Pattern '^m_EditorVersion: (\S+)').Matches[0].Groups[1].Value
         $UnityPath = Join-Path $env:ProgramFiles "Unity/Hub/Editor/$version/Editor/Unity.exe"
@@ -76,8 +86,9 @@ if ($Rebuild -or $BuildOnly -or !(Test-Path -LiteralPath $PlayerPath -PathType L
     try {
         $buildProject = & (Join-Path $PSScriptRoot 'Prepare-WorksiteBuild.ps1')
         Run-Unity $UnityPath @('-batchmode','-nographics','-quit','-projectPath',$buildProject,'-executeMethod','WorksitePpoWorkerBuild.Build','-worksitePlayer',$PlayerPath) $log
+        if (!(Test-Path -LiteralPath $PlayerPath -PathType Leaf)) { throw "Build did not produce $PlayerPath. See $log" }
+        [IO.File]::WriteAllText($stamp, $buildId)
     } finally { $buildLock.Dispose() }
-    if (!(Test-Path -LiteralPath $PlayerPath -PathType Leaf)) { throw "Build did not produce $PlayerPath. See $log" }
 }
 if ($BuildOnly) { Write-Host "Player: $PlayerPath"; return }
 

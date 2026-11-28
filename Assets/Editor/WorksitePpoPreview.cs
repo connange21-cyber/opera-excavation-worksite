@@ -12,6 +12,7 @@ public sealed class WorksitePpoPreview : EditorWindow
     static readonly string[] Modes = { "drive", "pivot", "move", "scoop", "dump", "combined" };
     const string Pending = "OperaSim.WorksitePreview.Pending";
     [SerializeField] int mode = 5;
+    [SerializeField] int phaseIndex = -1;
     [SerializeField] string[] checkpoints = new string[5];
     [SerializeField] int seed = 42;
     [SerializeField] float seconds = 120, speed = 1;
@@ -29,7 +30,14 @@ public sealed class WorksitePpoPreview : EditorWindow
         bool playing = EditorApplication.isPlayingOrWillChangePlaymode;
         using (new EditorGUI.DisabledScope(playing))
         {
-            mode = EditorGUILayout.Popup("단계", mode, Modes);
+            int selected = EditorGUILayout.Popup("단계", mode, Modes);
+            if (selected != mode) { mode = selected; phaseIndex = -1; }
+            if (mode < WorksiteJob.Stages.Length)
+            {
+                var phases = WorksiteJob.PhaseNames(Modes[mode]);
+                if (phaseIndex < 0 || phaseIndex >= phases.Length) phaseIndex = phases.Length - 1;
+                phaseIndex = EditorGUILayout.Popup("시연할 보상 단계", phaseIndex, phases);
+            }
             for (int i = 0; i < WorksiteJob.Stages.Length; i++)
             {
                 if (!Required(i)) continue;
@@ -95,7 +103,8 @@ public sealed class WorksitePpoPreview : EditorWindow
             }
             var settings = new WorksiteJob { stage = Modes[mode], policy = mode < 5 ? checkpoints[mode] : null,
                 drive = checkpoints[0], pivot = checkpoints[1], move = checkpoints[2], scoop = checkpoints[3],
-                dump = checkpoints[4], seconds = seconds, timeScale = speed, seed = seed, evaluate = true };
+                dump = checkpoints[4], phase = mode < WorksiteJob.Stages.Length ? phaseIndex + 1 : 0,
+                seconds = seconds, timeScale = speed, seed = seed, evaluate = true };
             SessionState.SetString(Pending, JsonUtility.ToJson(settings));
             error = null;
             EditorApplication.EnterPlaymode();
