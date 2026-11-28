@@ -363,34 +363,27 @@ public sealed class BucketPivotTraining : MonoBehaviour
         public void Tick(float dt)
         {
             var rig = state.Rig;
-            var body = rig.Chassis;
             state.Time += dt;
             // Target distance stays live. Track translation cannot count as a change in chassis orientation.
+            float previousError = Mathf.Abs(state.SignedError);
             state.SignedError = Mathf.DeltaAngle(rig.Heading, referenceYaw);
-            bool supported = rig.FrontRaised && rig.BucketGrounded;
-            if (supported && state.WasSupported)
-                state.TurnOnBucket += Mathf.DeltaAngle(state.LastHeading, rig.Heading);
-            state.LastHeading = rig.Heading;
+            bool supported = rig.FrontRaised && rig.BucketRearOnlySupported;
+            bool turnedOnRear = WorksiteStageEpisode.UpdateRearTurn(ref state.TurnOnBucket, Mathf.Abs(state.Offset),
+                previousError, Mathf.Abs(state.SignedError), supported && state.WasSupported);
             state.WasSupported = supported;
             state.FinalTurn = Mathf.DeltaAngle(state.StartHeading, rig.Heading);
-            bool aligned = Mathf.Abs(state.SignedError) <= AngleTolerance &&
-                Mathf.Sign(state.Offset) * state.TurnOnBucket >= .5f * Mathf.Abs(state.Offset) &&
-                Mathf.Sign(state.Offset) * state.FinalTurn >= .7f * Mathf.Abs(state.Offset) &&
-                rig.GroundedCount == 6 && !rig.BucketGrounded &&
-                Mathf.Abs(body.angularVelocity.y * Mathf.Rad2Deg) <= 2f &&
-                Vector3.ProjectOnPlane(body.position - state.Start, Vector3.up).sqrMagnitude <= 1f &&
-                Vector3.ProjectOnPlane(body.linearVelocity, Vector3.up).magnitude <= .15f;
+            bool aligned = turnedOnRear && WorksiteStageEpisode.PivotLanded(rig, state.Start);
             state.Hold = aligned ? state.Hold + dt : 0f;
         }
 
         public void Copy(float[] destination, int offset)
         {
-            Observe(state, PivotDriveManagerArea.PivotSeconds);
+            Observe(state, PivotDriveManagerArea.PivotSeconds, worksite: true);
             Array.Copy(state.Observations, 0, destination, offset, ObservationCount);
         }
     }
 
-    static void Observe(Trial t, float seconds)
+    static void Observe(Trial t, float seconds, bool worksite = false)
     {
         var rig = t.Rig;
         var body = rig.Chassis;
@@ -411,8 +404,9 @@ public sealed class BucketPivotTraining : MonoBehaviour
         x[10] = rig.FrontRaised ? 1 : 0;
         x[11] = Mathf.Clamp(rig.FrontClearance, -1, 1);
         x[12] = Mathf.Clamp01(t.Time / seconds);
-        x[13] = Mathf.Clamp(t.TurnOnBucket * Mathf.Sign(t.Offset) / Mathf.Max(.0001f, Mathf.Abs(t.Offset)), -1, 1);
-        x[14] = Mathf.Clamp01(t.Hold / HoldSeconds);
+        x[13] = worksite ? t.TurnOnBucket / Mathf.Max(WorksiteStageEpisode.AngularTolerance, Mathf.Abs(t.Offset))
+            : Mathf.Clamp(t.TurnOnBucket * Mathf.Sign(t.Offset) / Mathf.Max(.0001f, Mathf.Abs(t.Offset)), -1, 1);
+        x[14] = Mathf.Clamp01(t.Hold / (worksite ? WorksiteStageEpisode.HoldSeconds : HoldSeconds));
         for (int i = 0; i < 4; i++)
         {
             x[15 + i] = Mathf.DeltaAngle(0, rig.JointAngle(i)) / 180f;

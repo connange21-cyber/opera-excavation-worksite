@@ -110,11 +110,12 @@ public static class WorksiteTrainer
             }
             string[] sources = { settings.drive, settings.pivot, settings.move, settings.scoop, settings.dump };
             string[] inherited = { prior.drive, prior.pivot, prior.move, prior.scoop, prior.dump };
+            bool sameEvaluationRule = prior.evaluationRule == EvaluationRule;
             for (int i = 0; i < sources.Length; i++)
             {
                 // During automatic progression an earlier stage supplies its own immutable passed checkpoint.
                 if (i >= first) { sources[i] = ""; continue; }
-                if (string.IsNullOrWhiteSpace(sources[i])) sources[i] = inherited[i];
+                if (sameEvaluationRule && string.IsNullOrWhiteSpace(sources[i])) sources[i] = inherited[i];
                 if (!string.IsNullOrWhiteSpace(sources[i]))
                 {
                     string target = Path.Combine(Directory.CreateDirectory(Path.Combine(suite, "frozen")).FullName,
@@ -140,7 +141,7 @@ public static class WorksiteTrainer
                 info = new RunInfo { stage = stage, parentCheckpoint = resume, requestedCheckpoint = requested, startingEpisode = committed, settings = settings,
                     actionCount = WorksiteJob.Actions(stage),
                     evaluationRule = EvaluationRule,
-                    phasePassedAt = resume.Length > 0 && prior.evaluationRule == EvaluationRule ? prior.phasePassedAt : null,
+                    phasePassedAt = resume.Length > 0 && sameEvaluationRule ? prior.phasePassedAt : null,
                     drive = sources[0], pivot = sources[1], move = sources[2], scoop = sources[3], dump = sources[4] };
                 RestorePhase(info, stage, committed, settings.phase);
                 // Repeating or revisiting an earlier step starts a new branch of this policy.

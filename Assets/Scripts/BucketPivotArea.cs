@@ -26,6 +26,7 @@ public sealed class BucketPivotArea : MonoBehaviour
     public bool BucketRearOnlySupported => floorFaces == (FloorFace.Rear | FloorFace.UpwardLoad);
     public float Heading => Mathf.Atan2(Chassis.transform.forward.x, Chassis.transform.forward.z) * Mathf.Rad2Deg;
     public float FrontClearance => .5f * (WheelClearance(wheels[4]) + WheelClearance(wheels[5]));
+    public float FrontTrackHeight => .5f * (wheels[4].transform.position.y + wheels[5].transform.position.y);
     public float SwingCommand => joints[3].xDrive.targetVelocity / SwingRate;
     public float MaxTrackMotorTorque => wheels.Max(w => Mathf.Abs(w.motorTorque));
 

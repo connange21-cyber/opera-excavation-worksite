@@ -92,7 +92,7 @@ public sealed partial class WorksiteStageEpisode
             metrics.initial_distance_m = startDistance; // Horizontal distance to the A footprint.
             metrics.initial_bearing_deg = initialBearing; // Signed bearing to its center at the settled pose.
             lastHeading = Rig.Heading;
-            restingClearance = Rig.FrontClearance;
+            restingFrontHeight = Rig.FrontTrackHeight;
             initialAim = bestAim = BucketAim();
             minimumLoadedTipY = float.PositiveInfinity;
             initialCut = (float)Map.Soil.TerrainCutVolume;
