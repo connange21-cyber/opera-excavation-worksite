@@ -114,9 +114,10 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         simulatedStep = creditLastTick = false;
         Status = combined ? "combined" : settings.stage + " / " + episode.PhaseName;
         if (combined) SelectSkill("move");
-        // Keep the original 0.02 s PhysX timestep. Permit several simulated seconds per
-        // render frame at 100x; the default 0.33 s cap otherwise discards clock time.
-        if (!preview) Time.maximumDeltaTime = Mathf.Max(.3333f, settings.timeScale / 30f);
+        // The next job is accepted in Update. Already scheduled FixedUpdates still run
+        // after Finish pauses the world, so shrink the catch-up window as the worker accelerates.
+        if (!preview)
+            Time.maximumDeltaTime = Mathf.Clamp(.3333f / settings.timeScale, Time.fixedDeltaTime, .3333f);
         Time.timeScale = settings.timeScale;
     }
 
