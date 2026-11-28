@@ -10,6 +10,14 @@ using UnityEngine.SceneManagement;
 public sealed class WorksitePpoPreview : EditorWindow
 {
     static readonly string[] Modes = { "drive", "pivot", "move", "scoop", "dump", "combined" };
+    static readonly string[][] PhaseLabels = Array.ConvertAll(WorksiteJob.Stages, stage =>
+    {
+        var names = WorksiteJob.PhaseNames(stage);
+        var labels = new string[names.Length];
+        for (int i = 0; i < labels.Length; i++)
+            labels[i] = WorksiteJob.StepId(stage, i + 1) + "  " + names[i];
+        return labels;
+    });
     const string Pending = "OperaSim.WorksitePreview.Pending";
     [SerializeField] int mode = 5;
     [SerializeField] int phaseIndex = -1;
@@ -34,7 +42,7 @@ public sealed class WorksitePpoPreview : EditorWindow
             if (selected != mode) { mode = selected; phaseIndex = -1; }
             if (mode < WorksiteJob.Stages.Length)
             {
-                var phases = WorksiteJob.PhaseNames(Modes[mode]);
+                var phases = PhaseLabels[mode];
                 if (phaseIndex < 0 || phaseIndex >= phases.Length) phaseIndex = phases.Length - 1;
                 phaseIndex = EditorGUILayout.Popup("시연할 보상 단계", phaseIndex, phases);
             }

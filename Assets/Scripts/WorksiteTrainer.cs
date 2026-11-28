@@ -22,6 +22,7 @@ public static class WorksiteTrainer
         public int episodes = 10000, workers = 4, batchSize = 16, seed = 42, evalEvery = 200, evalEpisodes = 20;
         public float seconds = 60, timeScale = 100;
         public bool autoAdvance;
+        public int phase; // 0 follows the curriculum; a positive index trains only the selected component.
     }
 
     [Serializable]
@@ -30,7 +31,7 @@ public static class WorksiteTrainer
         public string stage, parentCheckpoint, requestedCheckpoint, drive, pivot, move, scoop, dump;
         public int startingEpisode, observationCount = WorksiteJob.Inputs;
         public int phase;
-        public string phaseName;
+        public string phaseName, stepId;
         // One cumulative policy episode per mastered reward component (zero = not yet mastered).
         public int[] phasePassedAt;
         public Settings settings;
@@ -39,7 +40,7 @@ public static class WorksiteTrainer
     [Serializable]
     sealed class Status
     {
-        public string state, stage, message, phaseName;
+        public string state, stage, message, phaseName, stepId;
         public int episode, phase;
     }
 
@@ -66,13 +67,20 @@ public static class WorksiteTrainer
         var settings = new Settings();
         JsonUtility.FromJsonOverwrite(File.ReadAllText(configPath), settings);
         int first = WorksiteJob.StageIndex(settings.stage);
+        var stagePhases = WorksiteJob.PhaseNames(settings.stage);
+        if (settings.phase < 0 || settings.phase > stagePhases.Length)
+            throw new ArgumentException($"Phase must be 1–{stagePhases.Length} for {settings.stage}. Omit it to follow the curriculum.");
+        bool singlePhase = settings.phase != 0;
+        if (singlePhase && settings.autoAdvance)
+            throw new ArgumentException("Choose a single phase or AutoAdvance.");
         if (string.IsNullOrWhiteSpace(settings.project) || !Directory.Exists(settings.project) ||
             settings.episodes < 1 || settings.workers < 1 || settings.batchSize < 1 ||
             settings.evalEpisodes < 1 || settings.evalEvery < 1 || !float.IsFinite(settings.seconds) ||
             settings.seconds <= 0 || !float.IsFinite(settings.timeScale) || settings.timeScale <= 0 || settings.timeScale > 100)
             throw new ArgumentException("Invalid project, episode, worker, batch, evaluation or timing setting.");
+        string selected = singlePhase ? $"_{WorksiteJob.StepId(settings.stage, settings.phase)}_{settings.stage}_{stagePhases[settings.phase - 1]}" : "";
         string suite = Directory.CreateDirectory(Path.Combine(Path.GetFullPath(settings.project), "UserSettings", "WorksiteRuns",
-            $"{DateTime.Now:yyyyMMdd-HHmmss}_seed{settings.seed}_{Guid.NewGuid():N}")).FullName;
+            $"{DateTime.Now:yyyyMMdd-HHmmss}{selected}_seed{settings.seed}_{Guid.NewGuid():N}")).FullName;
         Debug.Log($"WORKSITE RUN {suite}");
         string stage = settings.stage;
         int committed = 0;
@@ -124,8 +132,12 @@ public static class WorksiteTrainer
                 info = new RunInfo { stage = stage, parentCheckpoint = resume, requestedCheckpoint = requested, startingEpisode = committed, settings = settings,
                     phasePassedAt = resume.Length > 0 ? prior.phasePassedAt : null,
                     drive = sources[0], pivot = sources[1], move = sources[2], scoop = sources[3], dump = sources[4] };
-                RestorePhase(info, stage, committed);
-                bool passed = info.phasePassedAt[phases.Length - 1] > 0;
+                RestorePhase(info, stage, committed, settings.phase);
+                // Repeating or revisiting an earlier step starts a new branch of this policy.
+                // Later evaluations of the parent do not certify the weights we are about to update.
+                if (singlePhase || info.phasePassedAt[info.phase - 1] == 0)
+                    Array.Clear(info.phasePassedAt, info.phase - 1, phases.Length - info.phase + 1);
+                bool passed = info.phasePassedAt.All(ep => ep > 0);
                 if (!passed && committed >= settings.episodes)
                     throw new ArgumentException($"Target {settings.episodes} must exceed {stage}'s checkpoint episode {committed}.");
                 AtomicText(Path.Combine(directory, "run.json"), JsonUtility.ToJson(info, true));
@@ -134,8 +146,8 @@ public static class WorksiteTrainer
                 string csv = Path.Combine(directory, "episodes.csv");
                 Debug.Log($"WORKSITE CSV {csv}");
                 using var episodes = NewCsv(csv,
-                    "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score");
-                using var evaluations = NewCsv(Path.Combine(directory, "evaluations.csv"), "episode,successes,trials,success_rate,passed,phase,phase_name,mean_phase_score");
+                    "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id");
+                using var evaluations = NewCsv(Path.Combine(directory, "evaluations.csv"), "episode,successes,trials,success_rate,passed,phase,phase_name,mean_phase_score,step_id");
                 bool paused = false;
                 while (committed < settings.episodes && !passed)
                 {
@@ -160,14 +172,14 @@ public static class WorksiteTrainer
                         // Physical ratios are measured as floats (e.g. 60 L / 75 L may round just below .80).
                         promoted = score >= .80 - 1e-7;
                         evaluations.WriteLine(FormattableString.Invariant(
-                            $"{committed},{successes},{tests.Length},{(double)successes / tests.Length:R},{(promoted ? 1 : 0)},{info.phase},{info.phaseName},{score:R}"));
+                            $"{committed},{successes},{tests.Length},{(double)successes / tests.Length:R},{(promoted ? 1 : 0)},{info.phase},{info.phaseName},{score:R},{info.stepId}"));
                         evaluations.Flush();
-                        Debug.Log($"WORKSITE EVAL {stage}/{info.phaseName} episode={committed} mean_score={score:P1} successes={successes}/{tests.Length} passed={promoted}");
+                        Debug.Log($"WORKSITE EVAL {info.stepId} {stage}/{info.phaseName} episode={committed} mean_score={score:P1} successes={successes}/{tests.Length} passed={promoted}");
                         if (promoted)
                         {
                             info.phasePassedAt[info.phase - 1] = committed;
-                            passed = info.phase == phases.Length;
-                            RestorePhase(info, stage, committed);
+                            passed = info.phasePassedAt.All(ep => ep > 0);
+                            RestorePhase(info, stage, committed, settings.phase);
                             AtomicText(Path.Combine(directory, "run.json"), JsonUtility.ToJson(info, true));
                             paused = !passed && !settings.autoAdvance;
                         }
@@ -184,7 +196,7 @@ public static class WorksiteTrainer
                 Signal(suite, outcome, info, committed, final);
                 if (!passed || !settings.autoAdvance || i == WorksiteJob.Stages.Length - 1)
                 {
-                    Debug.Log($"WORKSITE END {outcome} {stage} phase={info.phaseName} episode={committed} checkpoint={final}");
+                    Debug.Log($"WORKSITE END {outcome} {info.stepId} {stage} phase={info.phaseName} episode={committed} checkpoint={final}");
                     return;
                 }
             }
@@ -201,13 +213,13 @@ public static class WorksiteTrainer
         if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException($"Pass the trained {stage} checkpoint for this stage.");
     }
 
-    static void RestorePhase(RunInfo info, string stage, int cutoff)
+    static void RestorePhase(RunInfo info, string stage, int cutoff, int selection)
     {
         string[] phases = WorksiteJob.PhaseNames(stage);
         info.phasePassedAt ??= new int[phases.Length]; // v2 checkpoints retain weights and start at the first component.
         if (info.phasePassedAt.Length != phases.Length)
             throw new InvalidDataException($"Unexpected curriculum for {stage} in checkpoint run.json.");
-        int completed = 0, previous = 0;
+        int previous = 0;
         for (int i = 0; i < phases.Length; i++)
         {
             int episode = info.phasePassedAt[i];
@@ -215,13 +227,15 @@ public static class WorksiteTrainer
             if (episode > cutoff) info.phasePassedAt[i] = 0;
             else if (episode != 0)
             {
-                if (completed != i || episode <= previous)
+                // A user can start at any numbered step. Zero entries remain unassessed.
+                if (episode <= previous)
                     throw new InvalidDataException($"Invalid phase history for {stage} in checkpoint run.json.");
-                completed++;
                 previous = episode;
             }
         }
-        info.phase = Math.Min(completed + 1, phases.Length);
+        int firstMissing = Array.IndexOf(info.phasePassedAt, 0);
+        info.phase = selection != 0 ? selection : firstMissing >= 0 ? firstMissing + 1 : phases.Length;
+        info.stepId = WorksiteJob.StepId(stage, info.phase);
         info.phaseName = phases[info.phase - 1];
     }
 
@@ -239,7 +253,7 @@ public static class WorksiteTrainer
         int cutoff = DigOnlyPpoPolicy.LoadWorksite(path, stage).Episodes;
         if (File.Exists(manifest)) JsonUtility.FromJsonOverwrite(ReadSharedText(manifest), prior);
         prior.stage = stage;
-        RestorePhase(prior, stage, cutoff);
+        RestorePhase(prior, stage, cutoff, prior.settings?.phase ?? 0);
         string csv = Path.Combine(Path.GetDirectoryName(source), "episodes.csv");
         using var input = new StreamReader(new FileStream(csv, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
         using var output = new StreamWriter(Path.Combine(directory, "episodes.csv"), false, new UTF8Encoding(false));
@@ -275,7 +289,7 @@ public static class WorksiteTrainer
         var m = r.metrics;
         string reason = "\"" + r.end.Replace("\"", "\"\"") + "\"";
         writer.WriteLine(FormattableString.Invariant(
-            $"{episode},{r.totalReward:R},{(r.success ? 1 : 0)},{reason},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},{info.phase},{info.phaseName},{m.phase_score:R}"));
+            $"{episode},{r.totalReward:R},{(r.success ? 1 : 0)},{reason},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},{info.phase},{info.phaseName},{m.phase_score:R},{info.stepId}"));
     }
 
     static string Snapshot(string directory, int episode)
@@ -296,8 +310,8 @@ public static class WorksiteTrainer
     {
         AtomicText(Path.Combine(suite, "status.json"),
             JsonUtility.ToJson(new Status { state = state, stage = info.stage, episode = episode, message = message,
-                phase = info.phase, phaseName = info.phaseName }));
-        Debug.Log($"WORKSITE {state} {info.stage}/{info.phaseName} {episode}: {message}");
+                phase = info.phase, phaseName = info.phaseName, stepId = info.stepId }));
+        Debug.Log($"WORKSITE {state} {info.stepId} {info.stage}/{info.phaseName} {episode}: {message}");
     }
 
     public static void AtomicText(string path, string contents)

@@ -13,9 +13,13 @@ param(
     [string]$ResumeFrom, [string]$Drive, [string]$Pivot, [string]$Scoop,
     [switch]$BuildOnly, [switch]$Rebuild,
     [string]$UnityPath,
-    [string]$PlayerPath
+    [string]$PlayerPath,
+    [ValidateRange(1, 5)] [int]$Phase
 )
 $ErrorActionPreference = 'Stop'
+$stagePhases = @{ drive=2; pivot=3; move=1; scoop=5; dump=2 }
+if ($Phase -gt $stagePhases[$Stage]) { throw "Stage $Stage has $($stagePhases[$Stage]) phases." }
+if ($Phase -and $AutoAdvance) { throw 'Use -Phase to train one numbered step, or -AutoAdvance to follow the curriculum.' }
 $customPlayer = [bool]$PlayerPath
 if (!$PlayerPath) { $PlayerPath = Join-Path $PSScriptRoot 'Builds/WorksitePPO/WorksitePpoPlayer.exe' }
 if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
@@ -65,8 +69,8 @@ function Run-Unity([string]$Exe, [string[]]$Arguments, [string]$Log) {
 $logs = [IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'Logs')).FullName
 $id = [Guid]::NewGuid().ToString('N')
 $PlayerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PlayerPath)
-# Old standalone players accept the same CLI but silently run the fixed-chassis rewards.
-$buildId = 'reward-curriculum-free-chassis-v1'
+# Players built before phase selection silently ignore the selected step.
+$buildId = 'worksite-numbered-manual-phase-v2'
 $stamp = "$PlayerPath.worksite-version"
 $playerExists = Test-Path -LiteralPath $PlayerPath -PathType Leaf
 $currentPlayer = $playerExists -and (Test-Path -LiteralPath $stamp -PathType Leaf) -and
@@ -93,7 +97,7 @@ if ($Rebuild -or $BuildOnly -or !$currentPlayer) {
 if ($BuildOnly) { Write-Host "Player: $PlayerPath"; return }
 
 $config = [ordered]@{
-    project = $PSScriptRoot; stage = $Stage.ToLowerInvariant(); episodes = $Episodes
+    project = $PSScriptRoot; stage = $Stage.ToLowerInvariant(); phase = $Phase; episodes = $Episodes
     workers = $Workers; batchSize = $BatchSize; seconds = $EpisodeSeconds; timeScale = $TimeScale
     seed = $Seed; evalEvery = $EvalEvery; evalEpisodes = $EvalEpisodes; autoAdvance = $AutoAdvance.IsPresent
     resumeFrom = (Resolve-Checkpoint $ResumeFrom); drive = (Resolve-Checkpoint $Drive)
@@ -102,6 +106,7 @@ $config = [ordered]@{
 $configPath = Join-Path $logs "worksite-config-$id.json"
 [IO.File]::WriteAllText($configPath, ($config | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
 $trainLog = Join-Path $logs "worksite-train-$id.log"
-Write-Host "Stage $Stage | per-policy target $Episodes | workers $Workers | batch $BatchSize | time scale $TimeScale | auto advance $($AutoAdvance.IsPresent)"
+$selection = if ($Phase) { "step $(@{drive='1';pivot='2';move='3';scoop='4A';dump='4B'}[$Stage])-$Phase" } else { 'curriculum' }
+Write-Host "Stage $Stage | $selection | per-policy target $Episodes | workers $Workers | batch $BatchSize | time scale $TimeScale | auto advance $($AutoAdvance.IsPresent)"
 Write-Host "Log: $trainLog"
 Run-Unity $PlayerPath @('-batchmode','-nographics','-worksiteTrain',$configPath) $trainLog

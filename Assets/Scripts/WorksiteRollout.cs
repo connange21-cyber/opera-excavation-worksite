@@ -9,6 +9,7 @@ public sealed class WorksiteJob
 {
     public const int Inputs = 158, MoveIndex = 2;
     public static readonly string[] Stages = { "drive", "pivot", "move", "scoop", "dump" };
+    static readonly string[] StepPrefixes = { "1", "2", "3", "4A", "4B" };
     static readonly string[][] Phases = {
         new[] { "approach", "park" }, new[] { "lift", "turn", "land" }, new[] { "park" },
         new[] { "align", "cut", "load", "lift", "hold" }, new[] { "deposit", "deliver" }
@@ -31,6 +32,13 @@ public sealed class WorksiteJob
     };
 
     public static string[] PhaseNames(string stage) => Phases[StageIndex(stage)];
+
+    public static string StepId(string stage, int phase)
+    {
+        int index = StageIndex(stage);
+        if (phase < 1 || phase > Phases[index].Length) throw new ArgumentOutOfRangeException(nameof(phase));
+        return $"{StepPrefixes[index]}-{phase}";
+    }
 }
 
 [Serializable]
