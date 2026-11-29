@@ -23,12 +23,14 @@ public sealed class WorksitePpoPreview : EditorWindow
     });
     const string Pending = "OperaSim.WorksitePreview.V3.Pending";
     const string MapOnly = "OperaSim.WorksitePreview.V3.MapOnly";
+    const string RoundCount = "OperaSim.WorksitePreview.V3.RoundCount";
     const string PivotTrial = "OperaSim.WorksitePreview.V3.PivotTrial";
     const string PivotTrialYaw = "OperaSim.WorksitePreview.V3.PivotTrialYaw";
     [SerializeField] int mode, phaseIndex;
     [SerializeField] int pivotGoalIndex;
     [SerializeField] string[] checkpoints = new string[5];
     [SerializeField] int seed = 42;
+    [SerializeField] int previewRounds = 1;
     [SerializeField] float seconds = 60, speed = 1;
     [SerializeField] float manualPivotYaw = 35f;
     WorksitePpoWorker runner;
@@ -86,7 +88,7 @@ public sealed class WorksitePpoPreview : EditorWindow
             }
             using (new EditorGUILayout.HorizontalScope())
             {
-                seed = EditorGUILayout.IntField("맵 시드", seed);
+                seed = EditorGUILayout.IntField("첫 판 맵 시드", seed);
                 if (GUILayout.Button("새 시드", GUILayout.Width(70))) seed = Guid.NewGuid().GetHashCode();
             }
             seconds = EditorGUILayout.FloatField("제한 시간 (시뮬레이션 초)", seconds);
@@ -99,11 +101,15 @@ public sealed class WorksitePpoPreview : EditorWindow
             }
             if (Modes[mode] == "pivot" && phaseIndex >= 1)
                 pivotGoalIndex = EditorGUILayout.Popup("정책 시연 목표", pivotGoalIndex, PivotGoalLabels);
+            previewRounds = Mathf.Max(1, EditorGUILayout.IntField(
+                new GUIContent("시연 판수", "첫 판은 입력한 맵 시드로 시작하고, 이후에는 매 판 새 시드를 뽑습니다."), previewRounds));
             if (GUILayout.Button("시연 시작")) StartPreview(false);
         }
         if (!string.IsNullOrEmpty(error)) EditorGUILayout.HelpBox(error, MessageType.Error);
         if (runner)
         {
+            EditorGUILayout.LabelField(runner.PreviewComplete ? "시연 완료" : "시연 회차",
+                $"{runner.PreviewRound} / {runner.PreviewRounds}   ·   맵 시드 {runner.PreviewSeed}");
             EditorGUILayout.LabelField("상태", runner.Status);
             if (mode == 5 && runner.Running)
             {
@@ -152,6 +158,7 @@ public sealed class WorksitePpoPreview : EditorWindow
             if (!mapOnly && settings.stage == "pivot" && settings.phase >= 2)
                 settings.pivotGoal = PivotGoalSettings[pivotGoalIndex];
             SessionState.SetBool(MapOnly, mapOnly);
+            if (!mapOnly) SessionState.SetInt(RoundCount, previewRounds);
             SessionState.SetBool(PivotTrial, pivotTrial);
             if (pivotTrial) SessionState.SetFloat(PivotTrialYaw, manualPivotYaw);
             SessionState.SetString(Pending, JsonUtility.ToJson(settings));
@@ -162,7 +169,26 @@ public sealed class WorksitePpoPreview : EditorWindow
         catch (Exception exception) { error = exception.Message; }
     }
 
-    void Update()
+    // Play Mode can focus the Game tab before the worksite has finished its Start callbacks.
+    void OnEnable()
+    {
+        EditorApplication.update += LaunchPendingPreview;
+        EditorApplication.playModeStateChanged += OnPlayModeChanged;
+    }
+
+    void OnDisable()
+    {
+        EditorApplication.update -= LaunchPendingPreview;
+        EditorApplication.playModeStateChanged -= OnPlayModeChanged;
+    }
+
+    static void OnPlayModeChanged(PlayModeStateChange state)
+    {
+        if (state == PlayModeStateChange.ExitingPlayMode || state == PlayModeStateChange.EnteredEditMode)
+            SessionState.EraseString(Pending);
+    }
+
+    void LaunchPendingPreview()
     {
         if (!EditorApplication.isPlaying) return;
         string json = SessionState.GetString(Pending, "");
@@ -180,22 +206,13 @@ public sealed class WorksitePpoPreview : EditorWindow
                     site.gameObject.AddComponent<PivotManualTrial>().RelativeGoal = SessionState.GetFloat(PivotTrialYaw, 35f);
                 Time.timeScale = job.timeScale;
                 mapStatus = $"{job.stage}   ·   시드 {job.seed}   ·   수동 조작";
+                FrameCamera(site);
             }
             else
             {
                 runner = new GameObject("Worksite policy preview").AddComponent<WorksitePpoWorker>();
-                runner.BeginPreview(job);
-            }
-            // The navigation goal or a far delivery zone may be outside the scene's default framing.
-            Camera camera = Camera.main;
-            if (camera && camera.orthographic)
-            {
-                Bounds framing = site.Map.DigZone;
-                if (!site.Map.VirtualGoal) framing.Encapsulate(site.Map.FillZone);
-                foreach (Renderer part in site.Map.Machine.GetComponentsInChildren<Renderer>())
-                    framing.Encapsulate(part.bounds);
-                camera.transform.position = framing.center - camera.transform.forward * 20f;
-                camera.orthographicSize = (framing.extents.magnitude + 1f) / Mathf.Min(1f, camera.aspect);
+                runner.PreviewRoundStarted += FrameCamera;
+                runner.BeginPreview(job, SessionState.GetInt(RoundCount, 1));
             }
         }
         catch (Exception exception)
@@ -205,6 +222,18 @@ public sealed class WorksitePpoPreview : EditorWindow
             EditorApplication.ExitPlaymode();
         }
         Repaint();
+    }
+
+    static void FrameCamera(ExcavationWorksite site)
+    {
+        Camera camera = Camera.main;
+        if (!camera || !camera.orthographic) return;
+        Bounds framing = site.Map.DigZone;
+        if (!site.Map.VirtualGoal) framing.Encapsulate(site.Map.FillZone);
+        foreach (Renderer part in site.Map.Machine.GetComponentsInChildren<Renderer>())
+            framing.Encapsulate(part.bounds);
+        camera.transform.position = framing.center - camera.transform.forward * 20f;
+        camera.orthographicSize = (framing.extents.magnitude + 1f) / Mathf.Min(1f, camera.aspect);
     }
 
     void OnInspectorUpdate() { if (runner) Repaint(); }

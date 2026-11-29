@@ -27,6 +27,13 @@ public sealed class WorksitePpoWorker : MonoBehaviour
     bool simulatedStep, creditLastTick, stopping, preview;
     bool removeCompletedJob;
     double nextPoll;
+    WorksiteJob queuedPreview;
+    HashSet<int> previewSeeds;
+    public int PreviewRound { get; private set; }
+    public int PreviewRounds { get; private set; }
+    public int PreviewSeed { get; private set; }
+    public bool PreviewComplete => preview && !stopping && !Running && PreviewRound == PreviewRounds && episode?.Done == true;
+    public event Action<ExcavationWorksite> PreviewRoundStarted;
     public bool Running => job != null && !stopping;
     public string Status { get; private set; } = "";
 
@@ -54,6 +61,20 @@ public sealed class WorksitePpoWorker : MonoBehaviour
 
     void Update()
     {
+        // Rebuild the worksite between rendered frames, outside the previous episode's physics tick.
+        if (queuedPreview != null && !stopping)
+        {
+            var next = queuedPreview;
+            queuedPreview = null;
+            int seed;
+            do { seed = Guid.NewGuid().GetHashCode() & int.MaxValue; }
+            while (seed == 0 || !previewSeeds.Add(seed));
+            next.seed = seed;
+            PreviewRound++;
+            try { StartEpisode(next); }
+            catch (Exception error) { Fail(error); }
+            return;
+        }
         if (stopping || mailbox == null || Time.realtimeSinceStartupAsDouble < nextPoll) return;
         nextPoll = Time.realtimeSinceStartupAsDouble + (job == null ? .02 : .5);
         try
@@ -95,10 +116,19 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         }
     }
 
-    public void BeginPreview(WorksiteJob settings)
+    public void BeginPreview(WorksiteJob settings, int rounds = 1)
     {
-        if (mailbox != null || Running) throw new InvalidOperationException("A policy is already running.");
+        if (settings == null) throw new ArgumentNullException(nameof(settings));
+        if (rounds < 1) throw new ArgumentOutOfRangeException(nameof(rounds));
+        if (mailbox != null || Running || queuedPreview != null || stopping)
+            throw new InvalidOperationException("Cannot start another policy on this worker.");
+        // System.Random generates the same terrain for a seed and its negative.
+        int layoutSeed = settings.seed == int.MinValue ? int.MaxValue : Math.Abs(settings.seed);
+        previewSeeds = rounds > 1 ? new HashSet<int> { layoutSeed == 0 ? int.MaxValue : layoutSeed } : null;
+        PreviewRounds = rounds;
+        PreviewRound = 1;
         preview = true;
+        settings = JsonUtility.FromJson<WorksiteJob>(JsonUtility.ToJson(settings));
         settings.evaluate = true;
         StartEpisode(settings);
     }
@@ -112,7 +142,8 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         if (!site || !site.Map) throw new InvalidOperationException("ExcavationWorksite must be initialized.");
         bool combined = settings.stage == "combined";
         if (combined && !preview) throw new InvalidOperationException("Stage 5 is available in policy preview.");
-        policy = combined ? null : DigOnlyPpoPolicy.LoadWorksite(settings.policy, settings.stage);
+        if (!preview || PreviewRound == 1)
+            policy = combined ? null : DigOnlyPpoPolicy.LoadWorksite(settings.policy, settings.stage);
         policy?.SetSamplingSeed(settings.seed);
         if (settings.stage == "move" || combined)
         {
@@ -142,6 +173,11 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         if (!preview)
             Time.maximumDeltaTime = Mathf.Clamp(.3333f / settings.timeScale, Time.fixedDeltaTime, .3333f);
         Time.timeScale = settings.timeScale;
+        if (preview)
+        {
+            PreviewSeed = settings.seed;
+            PreviewRoundStarted?.Invoke(site);
+        }
     }
 
     void LoadChild(string stage, string path)
@@ -253,7 +289,13 @@ public sealed class WorksitePpoWorker : MonoBehaviour
     {
         episode.Apply(StraightDriveTraining.Brake, 0);
         Status = $"{job.stage} / {episode.PhaseName} / {episode.End} / reward {totalReward:F3} / phase score {episode.PhaseScore:P0}";
-        if (!preview)
+        if (preview)
+        {
+            if (PreviewRounds > 1)
+                Debug.Log($"Worksite preview {PreviewRound}/{PreviewRounds} · seed {PreviewSeed} · {Status}");
+            if (PreviewRound < PreviewRounds) queuedPreview = job;
+        }
+        else
         {
             WorksiteRollout.Write(Path.Combine(mailbox, "result.bin"), job, trajectory,
                 episode.Success, episode.End, episode.MetricsJson, totalReward);
