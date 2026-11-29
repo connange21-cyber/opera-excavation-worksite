@@ -37,6 +37,8 @@ public sealed class DigFillTrainingMap : MonoBehaviour
     public bool LockChassisAndSwing { get; set; }
     public bool RandomizeBoxLayout => randomizeBoxLayout;
     public bool VirtualGoal { get; private set; }
+    internal static bool WithinDiggingReach(float horizontalRadius) =>
+        horizontalRadius >= MinRadius && horizontalRadius <= MaxRadius;
     [SerializeField] bool enableLocalTravel;
     public Terrain Surface { get; private set; }
     public DiffDriveController Tracks { get; private set; }
@@ -159,6 +161,29 @@ public sealed class DigFillTrainingMap : MonoBehaviour
             if (!TryLayout(cut, -cut)) throw new InvalidOperationException("Navigation goal is outside the worksite.");
             if (stage == "pivot" || stage == "move")
                 initialJointOffset = new Vector3(Draw(10f, 18f), Draw(-18f, -10f), Draw(8f, 15f));
+        }
+        else if (stage == "scoop" && phase == 1)
+        {
+            // Start the ZX120 with its teeth above level ground on the mound's swing circle.
+            // The tracks stay live, but upper swing alone can bring the teeth into A soil.
+            // About -43 degrees at the boom: the teeth graze the crest during a level sweep.
+            initialJointOffset.x = Draw(2.85f, 3.15f);
+            float side = rng.Next(2) == 0 ? -1f : 1f;
+            float cutBearing = chassisYaw + side * Draw(32f, 65f);
+            float cutRadius = Draw(3.60f, 3.75f);
+            var cut = Point(cutRadius, cutBearing);
+            float fillSide = rng.Next(2) == 0 ? -1f : 1f;
+            var fill = Point(Draw(MinRadius, MaxRadius), cutBearing + fillSide * Draw(110f, 160f));
+            if (!TryLayout(cut, fill)) throw new InvalidOperationException("Stage 4 swing layout does not fit the worksite.");
+
+            // Leave room to stop the empty bucket facing A; continuing the same swing meets real A soil.
+            var crest = Point(cutRadius, cutBearing + side * 16f);
+            moundCenter.x = crest.x;
+            moundCenter.z = crest.y;
+            moundRadius = Draw(.75f, .85f);
+            moundHeight = Draw(.94f, 1f);
+            pitRadius = Draw(.85f, 1.15f);
+            pitDepth = Draw(.55f, 1f);
         }
         else
         {

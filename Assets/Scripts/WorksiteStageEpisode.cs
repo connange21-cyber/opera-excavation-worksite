@@ -5,6 +5,7 @@ using UnityEngine;
 public sealed partial class WorksiteStageEpisode
 {
     public const float ParkDistance = .4f, HoldSeconds = .5f, AngularTolerance = 5f;
+    const float StopSpeed = .10f, StopAngularSpeed = 3f;
     const float RatioEpsilon = .000001f; // 0.060 / 0.075 m³ can round just below 80% in float.
     readonly ExcavationWorksite site;
     readonly string stage;
@@ -93,7 +94,13 @@ public sealed partial class WorksiteStageEpisode
             metrics.initial_bearing_deg = initialBearing; // Signed bearing to its center at the settled pose.
             lastHeading = Rig.Heading;
             restingFrontHeight = Rig.FrontTrackHeight;
-            initialAim = bestAim = BucketAim();
+            if (stage == "scoop" && phase == 1)
+            {
+                alignmentTargetAtStart = HorizontalFromSwingPivot(Map.DigZone.center);
+                MeasureScoopAlignment();
+                initialAim = bestAim = previousAim = metrics.scoop_anchored_aim_deg;
+            }
+            else initialAim = bestAim = previousAim = BucketAim();
             minimumLoadedTipY = float.PositiveInfinity;
             initialCut = (float)Map.Soil.TerrainCutVolume;
             return 0f;
@@ -103,6 +110,7 @@ public sealed partial class WorksiteStageEpisode
         metrics.elapsed_s = elapsed;
         metrics.distance_m = BoxDistance(Rig.Chassis.position, Map.DigZone);
         metrics.bearing_error_deg = Mathf.Abs(BearingError());
+        if (stage == "scoop" && phase == 1) MeasureScoopAlignment();
         bool wasSetup = NeedsScoop;
         float sideTiltPenalty = 0f;
         if (stage == "pivot")
@@ -144,8 +152,8 @@ public sealed partial class WorksiteStageEpisode
     bool ParkedForHold(float dt)
     {
         bool parked = metrics.distance_m <= ParkDistance && site.AppliedDrive == StraightDriveTraining.Brake &&
-            Vector3.ProjectOnPlane(Rig.Chassis.linearVelocity, Vector3.up).magnitude <= .10f &&
-            Mathf.Abs(Rig.Chassis.angularVelocity.y * Mathf.Rad2Deg) <= 3f && Rig.GroundedCount >= 4;
+            Vector3.ProjectOnPlane(Rig.Chassis.linearVelocity, Vector3.up).magnitude <= StopSpeed &&
+            Mathf.Abs(Rig.Chassis.angularVelocity.y * Mathf.Rad2Deg) <= StopAngularSpeed && Rig.GroundedCount >= 4;
         held = parked ? held + dt : 0f;
         return held + .0001f >= HoldSeconds;
     }
@@ -160,13 +168,11 @@ public sealed partial class WorksiteStageEpisode
         return Mathf.DeltaAngle(Rig.Heading, Mathf.Atan2(delta.x, delta.z) * Mathf.Rad2Deg);
     }
 
-    float BucketAim()
-    {
-        var pivot = Map.Joints[3].transform.position;
-        var tip = Vector3.ProjectOnPlane(Map.Tip.position - pivot, Vector3.up);
-        var target = Vector3.ProjectOnPlane(Map.DigZone.center - pivot, Vector3.up);
-        return Vector3.Angle(tip, target);
-    }
+    Vector3 HorizontalFromSwingPivot(Vector3 point) =>
+        Vector3.ProjectOnPlane(point - Map.Joints[3].transform.position, Vector3.up);
+
+    float BucketAim() =>
+        Vector3.Angle(HorizontalFromSwingPivot(Map.Tip.position), HorizontalFromSwingPivot(Map.DigZone.center));
 
     static float BoxDistance(Vector3 point, Bounds box)
     {

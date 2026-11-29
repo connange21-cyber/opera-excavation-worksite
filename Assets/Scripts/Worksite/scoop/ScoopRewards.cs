@@ -5,18 +5,37 @@ public sealed partial class WorksiteStageEpisode
     public const float ScoopFillRatio = .8f, LiftHeight = .15f;
     const float AlignProgressPerDegree = .60f / 180f, AlignWorseningCostPerDegree = .12f / 180f;
     float lastCut, lastLoad, lastLift, initialAim, bestAim, previousAim, minimumLoadedTipY;
+    Vector3 alignmentTargetAtStart;
     bool alignmentFinished;
+
+    void MeasureScoopAlignment()
+    {
+        // 목표 방위만 시작 시점에 고정한다. 현재 스윙축에서 버킷 끝까지의 방향은 차체 평행이동에 불변이다.
+        var heading = HorizontalFromSwingPivot(Map.Tip.position);
+        var liveTarget = HorizontalFromSwingPivot(Map.DigZone.center);
+        metrics.scoop_anchored_aim_deg = AlignmentAngle(heading, alignmentTargetAtStart);
+        metrics.scoop_live_aim_deg = AlignmentAngle(heading, liveTarget);
+        metrics.scoop_cut_radius_m = liveTarget.magnitude;
+        // Ground contact jitters vertically even with the brake on. Check travel along the ground and body rotation.
+        metrics.scoop_chassis_stopped = site.AppliedDrive == StraightDriveTraining.Brake && Rig.GroundedCount >= 4 &&
+            Vector3.ProjectOnPlane(Rig.Chassis.linearVelocity, Vector3.up).magnitude <= StopSpeed &&
+            Rig.Chassis.angularVelocity.magnitude * Mathf.Rad2Deg <= StopAngularSpeed;
+    }
+
+    // A vertical or zero-length projection has no bearing; Unity's Vector3.Angle would return zero.
+    static float AlignmentAngle(Vector3 heading, Vector3 target) =>
+        heading.sqrMagnitude > 1e-8f && target.sqrMagnitude > 1e-8f ? Vector3.Angle(heading, target) : 180f;
 
     float ScoopReward(float dt, float totalPayload, bool actionBoundary)
     {
         // A 4B worker always runs the entire learned scoop to prepare a real load.
         int scoopPhase = NeedsScoop ? WorksiteJob.PhaseNames("scoop").Length : phase;
-        float aim = BucketAim();
         float capacity = site.BucketVolumeM3;
         float reward = 0f;
         bool empty = totalPayload <= .001f;
         if (scoopPhase == 1)
         {
+            float aim = metrics.scoop_anchored_aim_deg;
             if (empty)
             {
                 // 허용각 안의 미세한 움직임은 무시한다. 같은 각도를 다시 줄여도 보상을 중복 지급하지 않는다.
@@ -33,7 +52,8 @@ public sealed partial class WorksiteStageEpisode
             }
             metrics.phase_score = initialAim <= AngularTolerance ? 1f :
                 Mathf.Clamp01((initialAim - bestAim) / (initialAim - AngularTolerance));
-            bool alignedAtRest = empty && aim <= AngularTolerance &&
+            bool alignedAtRest = empty && metrics.scoop_live_aim_deg <= AngularTolerance &&
+                DigFillTrainingMap.WithinDiggingReach(metrics.scoop_cut_radius_m) && metrics.scoop_chassis_stopped &&
                 Mathf.Abs(Rig.SwingCommand) < .001f && Mathf.Abs(Rig.JointVelocity(3)) <= 2f;
             held = alignedAtRest ? held + dt : 0f;
             if (held + .0001f >= HoldSeconds)
@@ -48,6 +68,7 @@ public sealed partial class WorksiteStageEpisode
         if (!empty) alignmentFinished = true;
         if (!alignmentFinished)
         {
+            float aim = BucketAim();
             float nextBest = Mathf.Min(bestAim, aim);
             reward += .15f * (bestAim - nextBest) / 180f;
             bestAim = nextBest;

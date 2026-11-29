@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -26,8 +27,8 @@ public sealed class WorksiteAppoTrainer
     [Serializable]
     sealed class Marker
     {
-        public string format, stage, checkpoint, drive, pivot, scoop, pivotGoal;
-        public int phase, completed, updates, lastAssigned, optimizerSteps;
+        public string format, stage, checkpoint, drive, pivot, scoop, pivotGoal, scoopAlignmentRule, parentCheckpoint;
+        public int phase, completed, updates, lastAssigned, optimizerSteps, startingEpisode;
     }
 
     [Serializable]
@@ -118,7 +119,8 @@ public sealed class WorksiteAppoTrainer
             lastToAssign = checked(status.lastAssigned + settings.episodes);
             WriteJson("settings.json", settings);
             using var episodes = NewCsv("episodes.csv",
-                "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg,pivot_rear_contact,pivot_edge_contacts,pivot_rear_contact_reward,pivot_edge_penalty,assignment,worker,updates,wall_s,pivot_side_tilt_penalty,pivot_supported_turn_deg");
+                "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg,pivot_rear_contact,pivot_edge_contacts,pivot_rear_contact_reward,pivot_edge_penalty,assignment,worker,updates,wall_s,pivot_side_tilt_penalty,pivot_supported_turn_deg,scoop_aim_progress_reward,scoop_aim_worsening_penalty,scoop_anchored_aim_deg,scoop_live_aim_deg,scoop_cut_radius_m,scoop_chassis_stopped");
+            Debug.Log("APPO CSV " + Path.Combine(settings.outputRoot, "episodes.csv"));
             using var updates = NewCsv("updates.csv",
                 "version,optimizer_steps,chunks,steps,mean_lag,max_lag,mean_importance,clip_fraction,dropped_steps_total,completed,wall_s");
             Checkpoint();
@@ -280,6 +282,7 @@ public sealed class WorksiteAppoTrainer
             input.CopyTo(output);
         model = DigOnlyPpoPolicy.LoadWorksite(parent, settings.stage);
         status.startingEpisode = status.completed = model.Episodes;
+        PinRewardHistory(source, parent, status.startingEpisode);
         status.optimizerSteps = model.AppoUpdateCount;
         status.lastAssigned = model.Episodes;
         if (marker == null) return;
@@ -298,6 +301,68 @@ public sealed class WorksiteAppoTrainer
             (marker.format != Format && !(marker.format == LegacyPivotFormat && marker.stage == "pivot" && marker.phase <= 2)))
             throw new InvalidDataException("Incompatible APPO checkpoint: " + path);
         return marker;
+    }
+
+    // Preserve the portable episode/reward history of the actual input weights. Older APPO snapshots
+    // kept their CSV only in the live run, which may already have advanced beyond this checkpoint.
+    static void PinRewardHistory(string source, string pinnedPolicy, int cutoff)
+    {
+        var rewards = new SortedDictionary<int, string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int needed = cutoff;
+        while (needed > 0 && seen.Add(Path.GetFullPath(source)))
+        {
+            string directory = Path.GetDirectoryName(source);
+            var parentDir = Directory.GetParent(directory);
+            string run = parentDir?.Name == "checkpoints" ? parentDir.Parent.FullName : directory;
+            string csv = Path.Combine(directory, "episodes.csv");
+            if (!File.Exists(csv)) csv = Path.Combine(run, "episodes.csv");
+            int first = 0;
+            if (File.Exists(csv))
+            {
+                using var input = new StreamReader(new FileStream(csv, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+                string header = input.ReadLine();
+                if (header != "episode,reward" && !(header?.StartsWith("episode,reward,", StringComparison.Ordinal) ?? false))
+                    throw new InvalidDataException("Invalid worksite episode history: " + csv);
+                for (string line; (line = input.ReadLine()) != null;)
+                {
+                    var columns = line.Split(new[] { ',' }, 3);
+                    if (columns.Length < 2 || !int.TryParse(columns[0], NumberStyles.None, CultureInfo.InvariantCulture, out int episode) || episode < 1)
+                        throw new InvalidDataException("Invalid episode in " + csv);
+                    if (episode > needed) break;
+                    if (!double.TryParse(columns[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double reward) || !double.IsFinite(reward))
+                        throw new InvalidDataException("Invalid reward in " + csv);
+                    if (first == 0) first = episode;
+                    rewards.Add(episode, columns[1]);
+                    if (episode == needed) break;
+                }
+            }
+            if (first == 1) break;
+            if (first > 1) needed = first - 1;
+            string manifest = Path.Combine(directory, "run.json");
+            if (!File.Exists(manifest)) manifest = Path.Combine(run, "run.json");
+            if (File.Exists(manifest))
+            {
+                Marker previous = JsonUtility.FromJson<Marker>(WorksiteRollout.ReadSharedText(manifest));
+                if (string.IsNullOrEmpty(previous.parentCheckpoint)) break;
+                needed = Math.Min(needed, previous.startingEpisode);
+                source = Path.Combine(Path.GetDirectoryName(manifest), previous.parentCheckpoint);
+            }
+            else
+            {
+                string config = Path.Combine(run, "settings.json");
+                if (!File.Exists(config)) break;
+                string previous = JsonUtility.FromJson<Settings>(WorksiteRollout.ReadSharedText(config)).resumeFrom;
+                if (string.IsNullOrEmpty(previous)) break;
+                source = Path.Combine(run, previous);
+            }
+        }
+        string target = Path.Combine(Path.GetDirectoryName(pinnedPolicy), "episodes.csv");
+        using var output = new StreamWriter(target, false, new UTF8Encoding(false));
+        output.WriteLine("episode,reward");
+        foreach (var item in rewards) output.WriteLine(FormattableString.Invariant($"{item.Key},{item.Value}"));
+        if (rewards.Count != cutoff)
+            Debug.LogWarning($"APPO HISTORY parent checkpoint {cutoff} has {rewards.Count} recorded rewards. Missing episodes are omitted: {source}");
     }
 
     string FreezeChild(string stage, string path)
@@ -360,6 +425,9 @@ public sealed class WorksiteAppoTrainer
             pivotGoal = settings.pivotGoal,
             completed = status.completed, updates = status.updates, lastAssigned = status.lastAssigned, optimizerSteps = model.AppoUpdateCount };
         model.Save(Path.Combine(pending, PolicyFile));
+        using (var csv = new FileStream(Path.Combine(settings.outputRoot, "episodes.csv"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (var snapshot = new FileStream(Path.Combine(pending, "episodes.csv"), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            csv.CopyTo(snapshot);
         WriteMarker(pending, marker);
         Directory.Move(pending, folder);
         status.checkpoint = Path.Combine(folder, PolicyFile);
@@ -370,6 +438,10 @@ public sealed class WorksiteAppoTrainer
 
     void WriteMarker(string directory, Marker marker)
     {
+        marker.startingEpisode = status.startingEpisode;
+        marker.parentCheckpoint = settings.resumeFrom.Length == 0 ? "" :
+            Path.GetRelativePath(directory, Path.Combine(settings.outputRoot, "parent", PolicyFile));
+        marker.scoopAlignmentRule = settings.stage == "scoop" ? WorksiteTrainer.ScoopAlignmentRule : null;
         // The whole run remains portable; snapshots reference the same immutable children.
         if (settings.stage == "move")
         {
@@ -378,7 +450,9 @@ public sealed class WorksiteAppoTrainer
         }
         if (settings.stage == "dump")
             marker.scoop = Path.GetRelativePath(directory, settings.scoop);
-        WorksiteTrainer.AtomicText(Path.Combine(directory, MarkerFile), JsonUtility.ToJson(marker, true));
+        string json = JsonUtility.ToJson(marker, true);
+        WorksiteTrainer.AtomicText(Path.Combine(directory, "run.json"), json);
+        WorksiteTrainer.AtomicText(Path.Combine(directory, MarkerFile), json);
     }
 
     StreamWriter NewCsv(string name, string header)
@@ -396,7 +470,7 @@ public sealed class WorksiteAppoTrainer
             throw new InvalidDataException("Invalid terminal phase score.");
         string end = "\"" + chunk.end.Replace("\"", "\"\"") + "\"";
         writer.WriteLine(FormattableString.Invariant(
-            $"{status.completed},{chunk.totalReward:R},{(chunk.success ? 1 : 0)},{end},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},{status.phase},{status.phaseName},{m.phase_score:R},{status.stepId},{worker.job.seed},{m.initial_distance_m:R},{m.initial_bearing_deg:R},{(m.pivot_rear_contact ? 1 : 0)},{m.pivot_edge_contacts},{m.pivot_rear_contact_reward:R},{m.pivot_edge_penalty:R},{worker.job.episode},{worker.id},{status.updates},{clock.Elapsed.TotalSeconds:F3},{m.pivot_side_tilt_penalty:R},{m.pivot_supported_turn_deg:R}"));
+            $"{status.completed},{chunk.totalReward:R},{(chunk.success ? 1 : 0)},{end},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},{status.phase},{status.phaseName},{m.phase_score:R},{status.stepId},{worker.job.seed},{m.initial_distance_m:R},{m.initial_bearing_deg:R},{(m.pivot_rear_contact ? 1 : 0)},{m.pivot_edge_contacts},{m.pivot_rear_contact_reward:R},{m.pivot_edge_penalty:R},{worker.job.episode},{worker.id},{status.updates},{clock.Elapsed.TotalSeconds:F3},{m.pivot_side_tilt_penalty:R},{m.pivot_supported_turn_deg:R},{m.scoop_aim_progress_reward:R},{m.scoop_aim_worsening_penalty:R},{m.scoop_anchored_aim_deg:R},{m.scoop_live_aim_deg:R},{m.scoop_cut_radius_m:R},{(m.scoop_chassis_stopped ? 1 : 0)}"));
     }
 
     void WriteJson(string filename, object data) =>
