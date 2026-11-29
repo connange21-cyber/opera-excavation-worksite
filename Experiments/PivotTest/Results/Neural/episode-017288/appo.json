@@ -1,0 +1,13 @@
+{
+    "format": "worksite-appo-v3",
+    "stage": "pivot",
+    "checkpoint": "",
+    "drive": "",
+    "pivot": "",
+    "scoop": "",
+    "phase": 2,
+    "completed": 17288,
+    "updates": 8765,
+    "lastAssigned": 17318,
+    "optimizerSteps": 26295
+}

@@ -10,6 +10,9 @@ using UnityEngine.SceneManagement;
 public sealed class WorksitePpoPreview : EditorWindow
 {
     static readonly string[] Modes = { "drive", "pivot", "move", "scoop", "dump", "combined" };
+    static readonly string[] PivotGoalSettings = { "medium", "near", "native", null };
+    static readonly string[] PivotGoalLabels = { "APPO · 중거리 (12–65°)", "APPO · 근거리 (12–30°)",
+                                                "APPO · 원래 목표", "기존 PPO · 원래 목표" };
     static readonly string[][] PhaseLabels = Array.ConvertAll(WorksiteJob.Stages, stage =>
     {
         var names = WorksiteJob.PhaseNames(stage);
@@ -20,15 +23,34 @@ public sealed class WorksitePpoPreview : EditorWindow
     });
     const string Pending = "OperaSim.WorksitePreview.V3.Pending";
     const string MapOnly = "OperaSim.WorksitePreview.V3.MapOnly";
+    const string PivotTrial = "OperaSim.WorksitePreview.V3.PivotTrial";
+    const string PivotTrialYaw = "OperaSim.WorksitePreview.V3.PivotTrialYaw";
     [SerializeField] int mode, phaseIndex;
+    [SerializeField] int pivotGoalIndex;
     [SerializeField] string[] checkpoints = new string[5];
     [SerializeField] int seed = 42;
     [SerializeField] float seconds = 60, speed = 1;
+    [SerializeField] float manualPivotYaw = 35f;
     WorksitePpoWorker runner;
     string error, mapStatus;
 
     [MenuItem("Tools/OperaSim/Worksite PPO/Preview policies")]
     public static void Open() => GetWindow<WorksitePpoPreview>("Worksite PPO v3");
+
+    [MenuItem("Tools/OperaSim/Worksite PPO/Manual pivot experiment")]
+    public static void StartManualPivot()
+    {
+        var window = GetWindow<WorksitePpoPreview>("Worksite PPO v3");
+        window.mode = Array.IndexOf(Modes, "pivot");
+        window.phaseIndex = 1;
+        window.seed = 180221;
+        window.speed = 1;
+        window.manualPivotYaw = 35f;
+        window.StartPreview(true, pivotTrial: true);
+    }
+
+    [MenuItem("Tools/OperaSim/Worksite PPO/Manual pivot experiment", true)]
+    static bool CanStartManualPivot() => !EditorApplication.isPlayingOrWillChangePlaymode;
 
     bool Required(int index) => mode == 5 || mode == index ||
         (mode == WorksiteJob.MoveIndex && index < 2) || (mode == 4 && index == 3);
@@ -70,6 +92,13 @@ public sealed class WorksitePpoPreview : EditorWindow
             seconds = EditorGUILayout.FloatField("제한 시간 (시뮬레이션 초)", seconds);
             speed = EditorGUILayout.Slider("시연 배속", speed, 1, 100);
             if (GUILayout.Button("맵만 보기 · 수동 조작")) StartPreview(true);
+            if (Modes[mode] == "pivot" && phaseIndex == 1)
+            {
+                manualPivotYaw = EditorGUILayout.Slider("수동 실험 목표 회전각 (°)", manualPivotYaw, -180f, 180f);
+                if (GUILayout.Button("피벗 실험 수동 조작 (버킷 마찰 1.0)")) StartPreview(true, pivotTrial: true);
+            }
+            if (Modes[mode] == "pivot" && phaseIndex >= 1)
+                pivotGoalIndex = EditorGUILayout.Popup("정책 시연 목표", pivotGoalIndex, PivotGoalLabels);
             if (GUILayout.Button("시연 시작")) StartPreview(false);
         }
         if (!string.IsNullOrEmpty(error)) EditorGUILayout.HelpBox(error, MessageType.Error);
@@ -103,11 +132,11 @@ public sealed class WorksitePpoPreview : EditorWindow
         site.SetTravelTarget(target);
     }
 
-    void StartPreview(bool mapOnly)
+    void StartPreview(bool mapOnly, bool pivotTrial = false)
     {
         try
         {
-            if (seconds <= 0 || !float.IsFinite(seconds)) throw new ArgumentException("양수인 제한 시간을 지정하세요.");
+            if (!mapOnly && (seconds <= 0 || !float.IsFinite(seconds))) throw new ArgumentException("양수인 제한 시간을 지정하세요.");
             for (int i = 0; i < checkpoints.Length; i++)
                 if (!mapOnly && Required(i) && !File.Exists(checkpoints[i]))
                     throw new FileNotFoundException(WorksiteJob.Stages[i] + " 정책 파일을 선택하세요.");
@@ -120,7 +149,11 @@ public sealed class WorksitePpoPreview : EditorWindow
                 drive = checkpoints[0], pivot = checkpoints[1], move = checkpoints[2], scoop = checkpoints[3],
                 dump = checkpoints[4], phase = mode < WorksiteJob.Stages.Length ? phaseIndex + 1 : 0,
                 seconds = seconds, timeScale = speed, seed = seed, evaluate = true };
+            if (!mapOnly && settings.stage == "pivot" && settings.phase >= 2)
+                settings.pivotGoal = PivotGoalSettings[pivotGoalIndex];
             SessionState.SetBool(MapOnly, mapOnly);
+            SessionState.SetBool(PivotTrial, pivotTrial);
+            if (pivotTrial) SessionState.SetFloat(PivotTrialYaw, manualPivotYaw);
             SessionState.SetString(Pending, JsonUtility.ToJson(settings));
             mapStatus = null;
             error = null;
@@ -143,6 +176,8 @@ public sealed class WorksitePpoPreview : EditorWindow
             if (SessionState.GetBool(MapOnly, false))
             {
                 site.BeginStage(job.seed, job.stage, job.phase, manual: true);
+                if (SessionState.GetBool(PivotTrial, false))
+                    site.gameObject.AddComponent<PivotManualTrial>().RelativeGoal = SessionState.GetFloat(PivotTrialYaw, 35f);
                 Time.timeScale = job.timeScale;
                 mapStatus = $"{job.stage}   ·   시드 {job.seed}   ·   수동 조작";
             }

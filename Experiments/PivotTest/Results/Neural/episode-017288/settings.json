@@ -1,0 +1,21 @@
+{
+    "outputRoot": "C:\\Chrono\\opera-excavation-worksite\\UserSettings\\PivotTest\\Neural\\medium-17288-ec56f732\\run",
+    "resumeFrom": "C:\\Chrono\\opera-excavation-worksite\\UserSettings\\PivotTest\\Neural\\near-17096-1af88e4f\\run\\checkpoints\\episode-017096\\policy.bin",
+    "stage": "pivot",
+    "drive": "",
+    "pivot": "",
+    "scoop": "",
+    "phase": 2,
+    "episodes": 192,
+    "workers": 3,
+    "rolloutSteps": 20,
+    "seed": 20261130,
+    "checkpointEvery": 32,
+    "batchSteps": 160,
+    "maxPolicyLag": 4,
+    "epochs": 3,
+    "seconds": 45.0,
+    "timeScale": 100.0,
+    "learningRate": 0.00007999999797903001,
+    "clipEpsilon": 0.15000000596046448
+}

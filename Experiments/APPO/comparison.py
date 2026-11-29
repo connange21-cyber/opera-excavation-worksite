@@ -7,7 +7,7 @@ from statistics import fmean
 from typing import NamedTuple
 
 from Training.worksite_phase import STEP_GROUP
-from .progress_plot import child_weights, history_files
+from .progress_plot import child_weights, history_files, pivot_plot_profile
 from .build_player import PROJECT
 
 
@@ -98,7 +98,8 @@ def compare_runs(result_dir):
     if not first_parent.is_file():
         first_parent = branch_root / "checkpoints/episode-000000/policy.bin"
     children = child_weights(result, settings)
-    # Match initial checkpoint bytes, fixed experts and simulated episode duration.
+    pivot_profile = pivot_plot_profile(settings, phase) if stage == "pivot" else None
+    # Match initial weights, fixed experts, episode duration and the pivot reward/target settings.
     if first_parent.is_file() and children is not None:
         original = first_parent.read_bytes()
         user_settings = PROJECT / "UserSettings"
@@ -110,6 +111,8 @@ def compare_runs(result_dir):
                     continue
                 args = info.get("settings") or info
                 if args.get("seconds") != settings.get("seconds") or child_weights(manifest.parent, info) != children:
+                    continue
+                if stage == "pivot" and (pivot_profile is None or pivot_plot_profile(args, phase, stock=True) != pivot_profile):
                     continue
                 if name == "PPO":
                     # Auto-advancing baselines can have already trained other phases on these weights.

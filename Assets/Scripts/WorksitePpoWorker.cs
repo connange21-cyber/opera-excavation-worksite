@@ -127,7 +127,8 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         }
         // Terrain randomness and action sampling are per episode, independent of worker assignment.
         UnityEngine.Random.InitState(settings.seed);
-        episode = new WorksiteStageEpisode(site, settings.stage, settings.seed, settings.seconds, settings.phase);
+        episode = new WorksiteStageEpisode(site, settings.stage, settings.seed, settings.seconds, settings.phase,
+                                           settings.pivotGoal);
         job = settings;
         trajectory.Clear();
         lastChoice = null;

@@ -1,3 +1,4 @@
+using System.Globalization;
 using UnityEngine;
 
 public sealed partial class WorksiteStageEpisode
@@ -8,6 +9,30 @@ public sealed partial class WorksiteStageEpisode
     float initialBearing, lastHeading, supportedTurn, restingFrontHeight, rearStartHeight;
     float teethClearSeconds = TeethReleaseSeconds;
     bool rearSupportedPreviously;
+
+    // Establish the heading after settling; a pivot expert called by a manager retains its actual destination.
+    void SetEpisodeGoal()
+    {
+        Vector3 target = site.TravelTarget;
+        if (!string.IsNullOrEmpty(pivotGoal) && pivotGoal != "native")
+        {
+            Vector3 position = Rig.Chassis.position;
+            Vector3 offset = target - position;
+            float radius = new Vector2(offset.x, offset.z).magnitude;
+            float nativeError = Mathf.DeltaAngle(Rig.Heading, Mathf.Atan2(offset.x, offset.z) * Mathf.Rad2Deg);
+            float angle;
+            if (pivotGoal == "near" || pivotGoal == "medium")
+            {
+                float limit = pivotGoal == "near" ? 30f : 65f;
+                angle = Mathf.Sign(nativeError) * Mathf.Lerp(12f, limit, Mathf.InverseLerp(12f, 180f, Mathf.Abs(nativeError)));
+            }
+            else angle = float.Parse(pivotGoal, CultureInfo.InvariantCulture);
+            float radians = (Rig.Heading + angle) * Mathf.Deg2Rad;
+            target.x = position.x + radius * Mathf.Sin(radians);
+            target.z = position.z + radius * Mathf.Cos(radians);
+        }
+        site.SetTravelTarget(target);
+    }
 
     internal static float PivotSideTiltPenalty(float tiltDegrees, float dt)
     {
@@ -20,7 +45,9 @@ public sealed partial class WorksiteStageEpisode
     {
         bool teeth = Rig.BucketTeethGrounded;
         bool rearTouch = Rig.BucketRearGrounded && !teeth;
+        bool appoTurn = phase == 2 && !string.IsNullOrEmpty(pivotGoal);
         float contactReward = rearTouch && !metrics.pivot_rear_contact && phase <= 2 ? 1f : 0f;
+        if (appoTurn) contactReward *= .05f;
         metrics.pivot_rear_contact |= rearTouch;
         metrics.pivot_rear_contact_reward += contactReward;
         if (teeth)
@@ -56,12 +83,14 @@ public sealed partial class WorksiteStageEpisode
         float initialError = Mathf.Abs(initialBearing);
         float previousTurn = supportedTurn;
         bool turnedOnRear = UpdateRearTurn(ref supportedTurn, initialError, previousError, error, rearTurnInterval);
+        metrics.pivot_supported_turn_deg = supportedTurn;
         float scale = Mathf.Max(initialError, AngularTolerance);
         float reward = (supportedTurn - previousTurn) / scale;
         if (phase == 2)
         {
             metrics.phase_score = supportedTurn / scale;
             if (turnedOnRear) Complete("turned_to_target");
+            if (appoTurn) return contactReward + .05f * (supportedTurn - previousTurn) + (turnedOnRear ? 1f : 0f);
             return contactReward + reward;
         }
         // 2-3 착지·정지. 목표 방향에 맞춘 차체가 접지 후 안정된 상태를 유지하면 성공한다.

@@ -17,7 +17,7 @@ public sealed class WorksiteAppoTrainer
     [Serializable]
     sealed class Settings
     {
-        public string outputRoot, resumeFrom, stage = "pivot", drive, pivot, scoop;
+        public string outputRoot, resumeFrom, stage = "pivot", drive, pivot, scoop, pivotGoal;
         public int phase = 2, episodes = 1000, workers = 16, rolloutSteps = 20, seed = 42, checkpointEvery = 1000;
         public int batchSteps = 256, maxPolicyLag = 4, epochs = 3;
         public float seconds = 60f, timeScale = 100f, learningRate = .0001f, clipEpsilon = .2f;
@@ -26,7 +26,7 @@ public sealed class WorksiteAppoTrainer
     [Serializable]
     sealed class Marker
     {
-        public string format, stage, checkpoint, drive, pivot, scoop;
+        public string format, stage, checkpoint, drive, pivot, scoop, pivotGoal;
         public int phase, completed, updates, lastAssigned, optimizerSteps;
     }
 
@@ -87,6 +87,7 @@ public sealed class WorksiteAppoTrainer
         JsonUtility.FromJsonOverwrite(File.ReadAllText(configPath), settings);
         // The shared stage table excludes the combined, manual handoff demonstration.
         status.stepId = WorksiteJob.StepId(settings.stage, settings.phase);
+        WorksiteJob.ValidatePivotGoal(settings.stage, settings.phase, settings.pivotGoal);
         if (string.IsNullOrWhiteSpace(settings.outputRoot) ||
             settings.episodes < 1 || settings.workers < 1 || settings.rolloutSteps < 1 || settings.checkpointEvery < 1 ||
             settings.batchSteps < 1 || settings.maxPolicyLag < 0 || settings.epochs < 1 ||
@@ -117,7 +118,7 @@ public sealed class WorksiteAppoTrainer
             lastToAssign = checked(status.lastAssigned + settings.episodes);
             WriteJson("settings.json", settings);
             using var episodes = NewCsv("episodes.csv",
-                "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg,pivot_rear_contact,pivot_edge_contacts,pivot_rear_contact_reward,pivot_edge_penalty,assignment,worker,updates,wall_s,pivot_side_tilt_penalty");
+                "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg,pivot_rear_contact,pivot_edge_contacts,pivot_rear_contact_reward,pivot_edge_penalty,assignment,worker,updates,wall_s,pivot_side_tilt_penalty,pivot_supported_turn_deg");
             using var updates = NewCsv("updates.csv",
                 "version,optimizer_steps,chunks,steps,mean_lag,max_lag,mean_importance,clip_fraction,dropped_steps_total,completed,wall_s");
             Checkpoint();
@@ -341,6 +342,7 @@ public sealed class WorksiteAppoTrainer
         string policy = Path.Combine(worker.box, "assignment-policy.bin");
         model.Save(policy);
         worker.job = new WorksiteJob { stage = settings.stage, phase = settings.phase, policy = policy,
+            pivotGoal = settings.pivotGoal,
             drive = settings.drive, pivot = settings.pivot, scoop = settings.scoop,
             version = status.updates, episode = assignment, seed = LayoutSeed(assignment), seconds = settings.seconds, timeScale = settings.timeScale };
         worker.index = 0;
@@ -355,6 +357,7 @@ public sealed class WorksiteAppoTrainer
         string folder = Path.Combine(settings.outputRoot, "checkpoints", name);
         string pending = Directory.CreateDirectory(folder + ".pending").FullName;
         var marker = new Marker { format = Format, stage = settings.stage, phase = settings.phase,
+            pivotGoal = settings.pivotGoal,
             completed = status.completed, updates = status.updates, lastAssigned = status.lastAssigned, optimizerSteps = model.AppoUpdateCount };
         model.Save(Path.Combine(pending, PolicyFile));
         WriteMarker(pending, marker);
@@ -393,7 +396,7 @@ public sealed class WorksiteAppoTrainer
             throw new InvalidDataException("Invalid terminal phase score.");
         string end = "\"" + chunk.end.Replace("\"", "\"\"") + "\"";
         writer.WriteLine(FormattableString.Invariant(
-            $"{status.completed},{chunk.totalReward:R},{(chunk.success ? 1 : 0)},{end},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},{status.phase},{status.phaseName},{m.phase_score:R},{status.stepId},{worker.job.seed},{m.initial_distance_m:R},{m.initial_bearing_deg:R},{(m.pivot_rear_contact ? 1 : 0)},{m.pivot_edge_contacts},{m.pivot_rear_contact_reward:R},{m.pivot_edge_penalty:R},{worker.job.episode},{worker.id},{status.updates},{clock.Elapsed.TotalSeconds:F3},{m.pivot_side_tilt_penalty:R}"));
+            $"{status.completed},{chunk.totalReward:R},{(chunk.success ? 1 : 0)},{end},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},{status.phase},{status.phaseName},{m.phase_score:R},{status.stepId},{worker.job.seed},{m.initial_distance_m:R},{m.initial_bearing_deg:R},{(m.pivot_rear_contact ? 1 : 0)},{m.pivot_edge_contacts},{m.pivot_rear_contact_reward:R},{m.pivot_edge_penalty:R},{worker.job.episode},{worker.id},{status.updates},{clock.Elapsed.TotalSeconds:F3},{m.pivot_side_tilt_penalty:R},{m.pivot_supported_turn_deg:R}"));
     }
 
     void WriteJson(string filename, object data) =>

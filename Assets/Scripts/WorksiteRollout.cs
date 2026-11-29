@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Threading;
 using UnityEngine;
@@ -17,6 +18,8 @@ public sealed class WorksiteJob
         new[] { "align", "cut", "load", "lift", "hold" }, new[] { "deposit", "deliver" }
     };
     public string stage, policy, drive, pivot, move, scoop, dump;
+    // Empty preserves the original PPO task. APPO jobs select native, near, medium, or a signed angle.
+    public string pivotGoal;
     public int episode, seed, version, phase;
     public float seconds, timeScale = 100f;
     public bool evaluate;
@@ -40,6 +43,17 @@ public sealed class WorksiteJob
 
     public static string[] PhaseNames(string stage) => Phases[StageIndex(stage)];
 
+    public static void ValidatePivotGoal(string stage, int phase, string goal)
+    {
+        if (string.IsNullOrEmpty(goal)) return;
+        if (stage != "pivot" || (phase != 2 && phase != 3))
+            throw new ArgumentException("pivotGoal applies only to pivot phases 2 and 3.");
+        if (goal == "native" || goal == "near" || goal == "medium") return;
+        if (!float.TryParse(goal, NumberStyles.Float, CultureInfo.InvariantCulture, out var degrees) ||
+            !float.IsFinite(degrees) || Mathf.Abs(degrees) > 180f)
+            throw new ArgumentException($"Invalid pivotGoal '{goal}'. Use native, near, medium, or an angle from -180 to 180.");
+    }
+
     public static string StepId(string stage, int phase)
     {
         int index = StageIndex(stage);
@@ -55,8 +69,7 @@ public sealed class WorksiteRolloutMetrics
     public float distance_m, bearing_error_deg, payload_a_m3, deposited_a_m3, cut_m3, peak_lift_m, start_dump_load_m3, elapsed_s;
     public bool pivot_rear_contact;
     public int pivot_edge_contacts;
-    public float pivot_rear_contact_reward, pivot_edge_penalty, pivot_side_tilt_penalty;
-    public float scoop_aim_progress_reward, scoop_aim_worsening_penalty;
+    public float pivot_rear_contact_reward, pivot_edge_penalty, pivot_side_tilt_penalty, pivot_supported_turn_deg;
     public float phase_score;
 }
 

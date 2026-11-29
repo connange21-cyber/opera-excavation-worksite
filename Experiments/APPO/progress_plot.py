@@ -5,7 +5,8 @@ import csv
 import io
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import re
 import time
 
 from Training.worksite_phase import STEP_GROUP, checkpoint_info
@@ -29,8 +30,33 @@ def child_weights(run, info):
         weights.append(path.read_bytes())
     return tuple(weights)
 
+def pivot_plot_profile(settings, phase, *, stock=False):
+    """Identify runs whose reward units, target distribution and time limit can share a curve."""
+    seconds = settings.get("seconds")
+    if not isinstance(seconds, (float, int)) or not math.isfinite(seconds) or seconds <= 0:
+        return None
+    if phase == 1:
+        return ("rear_contact", "native", seconds)
+    if stock:
+        return ("normalized_turn", "native", seconds)
+    goal = settings.get("pivotGoal")
+    if not goal:
+        # Older settings retain their original run path even after moving a checkpoint.
+        origin = PureWindowsPath(settings.get("outputRoot") or "")
+        parts = tuple(p.lower() for p in origin.parts)
+        if parts[-3:-1] == ("usersettings", "worksiteapporuns"):
+            return ("normalized_turn", "native", seconds)
+        if phase == 2 and parts[-5:-2] == ("usersettings", "pivottest", "neural") and parts[-1] == "run":
+            record = re.fullmatch(r"(near|medium)-\d+-[0-9a-f]{8}", parts[-2])
+            if record:
+                goal = record.group(1)
+    if goal not in ("near", "medium", "native"):
+        return None
+    return ("supported_degrees" if phase == 2 else "normalized_turn", goal, seconds)
+
+
 def history_files(run_dir):
-    """Yield CSVs and fork cutoffs from the same stage, phase and frozen experts."""
+    """Yield compatible CSVs and fork cutoffs from the same stage, phase and frozen experts."""
     run = Path(run_dir).resolve()
     chain = {}
     cutoff = None
@@ -59,6 +85,10 @@ def history_files(run_dir):
         prior = json.loads((parent_run / "settings.json").read_text(encoding="utf-8-sig"))
         if (prior.get("stage", "pivot"), prior.get("phase", 2)) != (stage, info["phase"]):
             break
+        if stage == "pivot":
+            profile = pivot_plot_profile(info, info["phase"])
+            if profile is None or pivot_plot_profile(prior, info["phase"]) != profile:
+                break
         weights = child_weights(run, info)
         if weights is None or weights != child_weights(parent_run, prior):
             break

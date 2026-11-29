@@ -1,0 +1,16 @@
+{
+    "state": "complete",
+    "checkpoint": "C:\\Chrono\\opera-excavation-worksite\\UserSettings\\PivotTest\\Neural\\medium-17288-ec56f732\\run\\checkpoints\\episode-017288\\policy.bin",
+    "message": "",
+    "stage": "pivot",
+    "phaseName": "turn",
+    "stepId": "2-2",
+    "phase": 2,
+    "startingEpisode": 17096,
+    "completed": 17288,
+    "target": 17288,
+    "updates": 8765,
+    "lastAssigned": 17318,
+    "optimizerSteps": 26295,
+    "droppedSteps": 0
+}

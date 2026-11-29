@@ -1,4 +1,4 @@
-# OperaSim 굴착 작업장 · version3
+# OperaSim 굴착 작업장 · ver4
 
 Unity Hub에서 프로젝트 폴더를 열고 Unity **6000.6.9f1**로 `Assets/Scenes/ExcavationWorksite.unity`를 실행합니다.
 
@@ -12,6 +12,12 @@ Unity Hub에서 프로젝트 폴더를 열고 Unity **6000.6.9f1**로 `Assets/Sc
 
 학습에서는 `drive·pivot·scoop·dump`가 각각 0.2초마다 같은 158개 관측으로 궤도·관절 조합 27개 중 하나를 결정합니다. 이동 상위 정책은 1초마다 하위 정책을 선택합니다. Unity의 **Tools > OperaSim > Worksite PPO > Preview policies**에서 단계와 시드를 골라 **맵만 보기 · 수동 조작**으로 먼저 확인할 수 있습니다.
 
-처음에는 version3 프로젝트의 [1-1 접근 노트북](Training/drive/1-1_접근.ipynb)을 엽니다. [학습 안내](Worksite-PPO.md#원하는-번호로-학습하기)에 13개 단계의 노트북, 보상 코드, 평가 및 시연 방법이 있습니다. 모든 단계는 같은 평가 100판에서 **평균 달성도 95% 이상**이고 **실제 성공이 95회 이상**일 때 통과합니다.
+ver4에서 2단계는 APPO로 학습합니다. 버킷 뒷면으로 지면을 짚고 하부 차체를 목표 방향으로 돌린 뒤 착지하는 순서입니다.
+
+- [2-1 버킷 뒷면 접촉](Training/pivot/2-1_APPO_버킷_뒷면_접촉.ipynb)은 새 가중치로 시작합니다.
+- [2-2 방향 회전](Training/pivot/2-2_APPO_테스트.ipynb)에서 **Run All**을 누르면 함께 제공하는 17,288회차 정책에서 1,000판을 더 학습합니다. 직접 학습한 2-1 정책을 이어 쓰려면 설정 셀에서 `RESUME_FROM = "previous"`로 바꿉니다.
+- [2-3 착지·정지](Training/pivot/2-3_APPO_착지_정지.ipynb)는 가장 최근에 완료한 2-2 학습의 정책과 옵티마이저 상태를 이어받습니다. 단계 간 이어학습은 Unity에서 확인했고, 착지 성공률은 별도 평가가 필요합니다.
+
+전체 과정을 처음부터 진행할 때는 [1-1 접근 노트북](Training/drive/1-1_접근.ipynb)을 엽니다. 13개 단계의 노트북, 보상 코드, 평가 및 시연 방법은 [학습 안내](Worksite-PPO.md#원하는-번호로-학습하기)에 있습니다.
 
 이 프로젝트는 [PWRI OperaSim-PhysX](https://github.com/pwri-opera/OperaSim-PhysX)에서 시작했습니다. upstream 기준 커밋은 `79fea2a6563d65c92454db74f6f81b55f2c3f0ff`입니다. 라이선스는 `LICENSE`를 참고하세요.

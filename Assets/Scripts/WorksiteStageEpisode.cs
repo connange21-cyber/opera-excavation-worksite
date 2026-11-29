@@ -8,6 +8,7 @@ public sealed partial class WorksiteStageEpisode
     const float RatioEpsilon = .000001f; // 0.060 / 0.075 m³ can round just below 80% in float.
     readonly ExcavationWorksite site;
     readonly string stage;
+    readonly string pivotGoal;
     readonly int phase;
     readonly float duration;
     readonly WorksiteRolloutMetrics metrics = new();
@@ -25,7 +26,8 @@ public sealed partial class WorksiteStageEpisode
     public string PhaseName { get; }
     public string CombinedSkill { get; private set; } = "move";
 
-    public WorksiteStageEpisode(ExcavationWorksite site, string stage, int seed, float seconds, int phase = 0)
+    public WorksiteStageEpisode(ExcavationWorksite site, string stage, int seed, float seconds, int phase = 0,
+                                string pivotGoal = null)
     {
         this.site = site ? site : throw new ArgumentNullException(nameof(site));
         if (!(seconds > 0) || !float.IsFinite(seconds)) throw new ArgumentOutOfRangeException(nameof(seconds));
@@ -39,6 +41,8 @@ public sealed partial class WorksiteStageEpisode
         }
         else PhaseName = "preview";
         this.stage = stage;
+        WorksiteJob.ValidatePivotGoal(stage, this.phase, pivotGoal);
+        this.pivotGoal = pivotGoal;
         duration = seconds;
         NeedsScoop = stage == "dump";
         site.BeginStage(seed, stage, this.phase);
@@ -81,7 +85,7 @@ public sealed partial class WorksiteStageEpisode
             if (settleTime + .0001f < .6f) return 0f;
             Settling = false;
             startPosition = Rig.Chassis.position;
-            site.SetTravelTarget(site.TravelTarget);
+            SetEpisodeGoal();
             startDistance = prevDistance = BoxDistance(startPosition, Map.DigZone);
             prevTipDistance = BoxDistance(Map.Tip.position, Map.DigZone);
             initialBearing = BearingError();
@@ -89,7 +93,7 @@ public sealed partial class WorksiteStageEpisode
             metrics.initial_bearing_deg = initialBearing; // Signed bearing to its center at the settled pose.
             lastHeading = Rig.Heading;
             restingFrontHeight = Rig.FrontTrackHeight;
-            initialAim = bestAim = previousAim = BucketAim();
+            initialAim = bestAim = BucketAim();
             minimumLoadedTipY = float.PositiveInfinity;
             initialCut = (float)Map.Soil.TerrainCutVolume;
             return 0f;
