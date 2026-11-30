@@ -1,0 +1,6 @@
+{
+  "mound_height_m": [0.70, 1.40],
+  "profiles": [
+    {"name": "zero", "cohesion_pa": [0.0, 0.0], "friction_deg": [0.0, 0.0]}
+  ]
+}

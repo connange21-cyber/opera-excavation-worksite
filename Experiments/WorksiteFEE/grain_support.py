@@ -1,0 +1,45 @@
+"""Unilateral contact between loose PhysX spheres and the uncut elevated raster."""
+import torch
+
+from Experiments.IsaacPivot.soil_task_model import CELL_SIZE_M, LOW_XY_M
+
+
+def surface_contact(height, xyz, radius):
+    """Sample the bilinear patch tangent plane and the sphere-to-plane signed distance."""
+    size = height.shape[-1]
+    cell = ((xyz[..., :2] - LOW_XY_M) / CELL_SIZE_M - .5).nan_to_num().clamp(0, size - 1)
+    lo = cell.long().clamp_max(size - 2)
+    fx, fy = (cell - lo).unbind(-1)
+    i, j = lo.unbind(-1)
+    lanes = torch.arange(len(height), device=height.device)[:, None]
+    h00, h10 = height[lanes, i, j], height[lanes, i + 1, j]
+    h01, h11 = height[lanes, i, j + 1], height[lanes, i + 1, j + 1]
+    level = torch.lerp(torch.lerp(h00, h10, fx), torch.lerp(h01, h11, fx), fy)
+    dx = torch.lerp(h10 - h00, h11 - h01, fy) / CELL_SIZE_M
+    dy = torch.lerp(h01 - h00, h11 - h10, fx) / CELL_SIZE_M
+    normal = torch.nn.functional.normalize(torch.stack((-dx, -dy, torch.ones_like(dx)), dim=-1), dim=-1)
+    gap = (xyz[..., 2] - level) * normal[..., 2] - radius
+    # PhysX already supports the flat roadbed. Pits in the raster do not cut that collider.
+    in_bounds = ((xyz[..., :2] >= LOW_XY_M) & (xyz[..., :2] < LOW_XY_M + size * CELL_SIZE_M)).all(-1)
+    raised = (level > .001) & in_bounds
+    return normal, gap, raised
+
+
+def contact_wrench(normal, gap, enabled, linear, angular, radius, mass, dt, gravity):
+    """Dissipative normal impulse plus bounded sphere/terrain sliding friction, in world axes."""
+    vn = (linear * normal).sum(-1)
+    # Cancel closing speed and gravity along the normal. Correct overlapping centres
+    # gradually, bounded to 0.5 m/s even after a sudden local terrain deposit.
+    recover = (-.2 * gap / dt).clamp(0., .5)
+    up = (recover - vn + gravity * normal[..., 2] * dt).clamp(0., 4.) * (mass / dt)
+    up = torch.where(enabled & (gap <= 0), up, 0.)
+    lever = -radius * normal
+    slip = linear + torch.linalg.cross(angular, lever, dim=-1)
+    slip = slip - (slip * normal).sum(-1, keepdim=True) * normal
+    speed = slip.norm(dim=-1)
+    # Solid-sphere contact effective tangential mass is 2m/7. Use the loose
+    # clod's existing dynamic surface friction (0.5), independent of bulk soil φ.
+    friction = torch.minimum((2 / 7) * mass / dt * speed, .5 * up)
+    tangent = -slip * (friction / speed.clamp_min(1.e-8))[..., None]
+    return torch.nan_to_num(up[..., None] * normal + tangent), torch.nan_to_num(
+        torch.linalg.cross(lever, tangent, dim=-1))

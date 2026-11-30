@@ -188,6 +188,7 @@ public class SoilParticleSettings : MonoBehaviour
     private bool trainingTerrainDirty;
     private int depositedParticles;
     public bool TrainingActive => trainingTerrain != null;
+    internal WorksiteFeeSoil Fee { get; set; }
     // Signed m³ relative to the initial heightmap. Positive means progress in that box.
     public double TerrainCutVolume => TrainingActive ? -cutBox.ChangeFromInitial(trainingTerrain, originalHeights) : 0;
     public double TerrainFillVolume => TrainingActive ? fillBox.ChangeFromInitial(trainingTerrain, originalHeights) : 0;
@@ -382,6 +383,9 @@ public class SoilParticleSettings : MonoBehaviour
         trainingFill = fillZone;
     }
 
+    internal void RepositionTrainingBoxes(Bounds digZone, Bounds fillZone) =>
+        SetTrainingBoxes(trainingTerrain, digZone, fillZone);
+
     public void ResetTrainingEpisode() => ResetTrainingEpisode(trainingDig, trainingFill);
 
     public void ResetTrainingEpisode(Bounds digZone, Bounds fillZone, float[,] initialHeights = null)
@@ -552,6 +556,7 @@ public class SoilParticleSettings : MonoBehaviour
         var rock = Instantiate(rockPrefab, TrainingActive ? transform : null);
         rock.transform.position = point;
         var detector = rock.AddComponent<RockObjectDetector>();
+        if (Fee != null) rock.GetComponent<Rigidbody>().mass = Fee.DensityKgM3 * particle_volume;
         detector.manager = this;
         detector.terrainObjectName = terrainObjectName;
         detector.trainingSpawn = point;
@@ -575,6 +580,9 @@ public class SoilParticleSettings : MonoBehaviour
         if (!enable || bucket == null)
             return;
 
+        Fee?.ReadContact(other, bucket);
+        if (Fee != null && !Fee.CanEmit) return;
+
         if (TrainingActive ? other.gameObject != gameObject : other.gameObject.name != terrainObjectName)
             return;
 
@@ -584,6 +592,7 @@ public class SoilParticleSettings : MonoBehaviour
             for (int i = 0; i < other.contactCount; i++)
             {
                 var contact = other.GetContact(i);
+                if (Fee != null && !bucket.IsLoadingPoint(contact.point)) continue;
                 if (!bucket.IsCuttingPoint(contact.point)) continue;
                 var terrainPoint = contact.point;
                 Collider exteriorBucket = null;
@@ -594,7 +603,8 @@ public class SoilParticleSettings : MonoBehaviour
                     if (!TryGetExteriorSpawnPoint(contact, bucket.cuttingFrame, out rockSpawnPoint)) continue;
                 }
                 else rockSpawnPoint = GetBucketInteriorSpawnPoint(terrainPoint, bucket.transform.position, contact.normal);
-                if (!TryExcavate(terrainPoint, rockSpawnPoint, bucket, exteriorBucket)) continue;
+                // Debit the same contact footprint at which FEE accounted for the failed slice.
+                if (!TryExcavate(Fee?.CutSurfacePoint ?? terrainPoint, rockSpawnPoint, bucket, exteriorBucket)) continue;
                 last_created_time = now;
                 break;
             }
@@ -642,6 +652,8 @@ public class SoilParticleSettings : MonoBehaviour
 
     public void OnBucketTrigger(Collider other, BucketRocks bucket)
     {
+        // Triggers have no solved impulse and cannot establish failure of intact FEE soil.
+        if (Fee != null) return;
         if (!enable || bucket == null)
             return;
 
@@ -669,6 +681,7 @@ public class SoilParticleSettings : MonoBehaviour
         }
         else ModifyTerrain(terrainPoint, -particle_volume);
         CreateRock(spawnPoint, bucket, exteriorBucket).CutZoneSourceM3 = particle_volume * cutZoneFraction;
+        Fee?.Emitted();
         return true;
     }
 

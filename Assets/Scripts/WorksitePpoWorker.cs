@@ -12,10 +12,10 @@ using Debug = UnityEngine.Debug;
 public sealed class WorksitePpoWorker : MonoBehaviour
 {
     const float ManagerPeriod = 1f;
-    readonly float[] observations = new float[ExcavationWorksite.ObservationCount];
+    float[] observations = new float[ExcavationWorksite.ObservationCount];
     readonly List<DigOnlyPpoPolicy.Step> trajectory = new();
     readonly Dictionary<string, DigOnlyPpoPolicy> children = new();
-    readonly Dictionary<string, string> childPaths = new();
+    readonly Dictionary<string, (string path, bool fee)> childPaths = new();
     WorksiteStageEpisode episode;
     WorksiteJob job;
     DigOnlyPpoPolicy policy;
@@ -33,6 +33,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
     public int PreviewRounds { get; private set; }
     public int PreviewSeed { get; private set; }
     public bool PreviewComplete => preview && !stopping && !Running && PreviewRound == PreviewRounds && episode?.Done == true;
+    public float? PreviewHeadingHoldSeconds => episode?.HeadingHoldSeconds;
     public event Action<ExcavationWorksite> PreviewRoundStarted;
     public bool Running => job != null && !stopping;
     public string Status { get; private set; } = "";
@@ -141,25 +142,29 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         var site = FindFirstObjectByType<ExcavationWorksite>();
         if (!site || !site.Map) throw new InvalidOperationException("ExcavationWorksite must be initialized.");
         bool combined = settings.stage == "combined";
+        if (settings.fee && !preview) throw new InvalidOperationException("FEE training runs in Isaac. Use Unity's FEE preview to replay its checkpoints.");
+        site.SetFeeEnabled(settings.fee, settings.materialEpisode, combined ? settings.move : settings.policy);
+        if (observations.Length != site.ActiveObservationCount)
+            observations = new float[site.ActiveObservationCount];
         if (combined && !preview) throw new InvalidOperationException("Stage 5 is available in policy preview.");
         if (!preview || PreviewRound == 1)
-            policy = combined ? null : DigOnlyPpoPolicy.LoadWorksite(settings.policy, settings.stage);
+            policy = combined ? null : DigOnlyPpoPolicy.LoadWorksite(settings.policy, settings.stage, settings.fee);
         policy?.SetSamplingSeed(settings.seed);
         if (settings.stage == "move" || combined)
         {
-            LoadChild("drive", settings.drive);
-            LoadChild("pivot", settings.pivot);
+            LoadChild("drive", settings.drive, settings.fee);
+            LoadChild("pivot", settings.pivot, settings.fee);
         }
-        if (settings.stage == "dump" || combined) LoadChild("scoop", settings.scoop);
+        if (settings.stage == "dump" || combined) LoadChild("scoop", settings.scoop, settings.fee);
         if (combined)
         {
-            LoadChild("move", settings.move);
-            LoadChild("dump", settings.dump);
+            LoadChild("move", settings.move, settings.fee);
+            LoadChild("dump", settings.dump, settings.fee);
         }
         // Terrain randomness and action sampling are per episode, independent of worker assignment.
         UnityEngine.Random.InitState(settings.seed);
         episode = new WorksiteStageEpisode(site, settings.stage, settings.seed, settings.seconds, settings.phase,
-                                           settings.pivotGoal);
+                                           settings.pivotGoal, settings.simpleTurnTest);
         job = settings;
         trajectory.Clear();
         lastChoice = null;
@@ -180,12 +185,12 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         }
     }
 
-    void LoadChild(string stage, string path)
+    void LoadChild(string stage, string path, bool fee)
     {
         if (string.IsNullOrEmpty(path)) throw new InvalidDataException($"Select a trained {stage} checkpoint.");
-        if (childPaths.TryGetValue(stage, out string previous) && previous == path) return;
-        children[stage] = DigOnlyPpoPolicy.LoadWorksite(path, stage);
-        childPaths[stage] = path;
+        if (childPaths.TryGetValue(stage, out var previous) && previous == (path, fee)) return;
+        children[stage] = DigOnlyPpoPolicy.LoadWorksite(path, stage, fee);
+        childPaths[stage] = (path, fee);
     }
 
     public void SelectSkill(string skill)
@@ -276,11 +281,18 @@ public sealed class WorksitePpoWorker : MonoBehaviour
             decisionIn = ManagerPeriod;
         }
         string child = selectedSkill == 0 ? "drive" : "pivot";
+        if (job.fee && child == "pivot") episode.ObservePivotHeading(observations);
         ApplyPrimitive(children[child].BestAction(observations), child);
     }
 
     void ApplyPrimitive(int action, string skill)
     {
+        if (job.fee && (action == 27 || action == 28))
+        {
+            episode.Apply(action == 27 ? BucketPivotArea.TrackLeft : BucketPivotArea.TrackRight,
+                BucketPivotArea.Hold, pivotOption: skill == "pivot");
+            return;
+        }
         WorksiteJob.DecodePrimitive(action, out int track, out int joint);
         episode.Apply(track, joint, pivotOption: skill == "pivot");
     }

@@ -45,13 +45,20 @@ public sealed class DigOnlyPpoPolicy
         new DigOnlyPpoPolicy(WorksiteJob.Inputs, seed, WorksiteJob.Actions(stage),
                              WorksiteMagic + WorksiteJob.StageIndex(stage));
 
-    public static DigOnlyPpoPolicy LoadWorksite(string path, string stage) =>
-        Load(path, WorksiteJob.Inputs, WorksiteJob.Actions(stage), WorksiteMagic + WorksiteJob.StageIndex(stage));
+    public static DigOnlyPpoPolicy LoadWorksite(string path, string stage, bool fee = false)
+    {
+        int index = WorksiteJob.StageIndex(stage);
+        return fee
+            ? Load(path, WorksiteFeeSoil.Inputs, index == WorksiteJob.MoveIndex ? 2 : WorksiteFeeSoil.PrimitiveActions,
+                   WorksiteFeeSoil.Magic + index)
+            : Load(path, WorksiteJob.Inputs, WorksiteJob.Actions(stage), WorksiteMagic + index);
+    }
 
     // Identical snapshot weights, independent exploration for each episode in the worker pool.
     public void SetSamplingSeed(int seed) => rng = seed == 0 ? 1u : unchecked((uint)seed);
 
-    bool IsWorksite => checkpointMagic >= WorksiteMagic && checkpointMagic < WorksiteMagic + WorksiteJob.Stages.Length;
+    bool IsFee => checkpointMagic >= WorksiteFeeSoil.Magic && checkpointMagic < WorksiteFeeSoil.Magic + WorksiteJob.Stages.Length;
+    bool IsWorksite => IsFee || (checkpointMagic >= WorksiteMagic && checkpointMagic < WorksiteMagic + WorksiteJob.Stages.Length);
 
     DigOnlyPpoPolicy(int inputs, int seed, int actionCount, int checkpointMagic)
     {
@@ -302,7 +309,8 @@ public sealed class DigOnlyPpoPolicy
         long expectedLength = (hasActionCount ? 6L : 5L) * sizeof(int) + 3L * sizeof(float) * policy.weights.Length;
         if (reader.BaseStream.Length != expectedLength || reader.ReadInt32() != expectedMagic ||
             reader.ReadInt32() != observationCount)
-            throw new InvalidDataException(policy.IsWorksite ? $"Expected a version3 '{WorksiteJob.Stages[expectedMagic - WorksiteMagic]}' checkpoint with {observationCount} inputs and {actionCount} actions."
+            throw new InvalidDataException(policy.IsFee ? $"Expected an FEE '{WorksiteJob.Stages[expectedMagic - WorksiteFeeSoil.Magic]}' checkpoint with {observationCount} inputs and {actionCount} actions."
+                : policy.IsWorksite ? $"Expected a version3 '{WorksiteJob.Stages[expectedMagic - WorksiteMagic]}' checkpoint with {observationCount} inputs and {actionCount} actions."
                 : expectedMagic == PivotDriveManagerMagic ? "Expected a drive/pivot manager PPO checkpoint (MGR1)."
                 : expectedMagic == GroundNavigationMagic ? "Expected a unified navigation PPO checkpoint (NAV1)."
                 : expectedMagic == BucketPivotMagic ? "Incompatible bucket-pivot PPO checkpoint." : "Incompatible PPO checkpoint.");

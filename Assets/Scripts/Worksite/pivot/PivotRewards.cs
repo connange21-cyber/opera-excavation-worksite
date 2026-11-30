@@ -3,10 +3,13 @@ using UnityEngine;
 
 public sealed partial class WorksiteStageEpisode
 {
+    internal const float FeeHeadingTolerance = .5f, FeeHeadingHoldSeconds = 2f;
     const float TeethReleaseSeconds = .2f;
     const float SideTiltStartDegrees = 10f, SideTiltFullDegrees = 30f;
     const float SideTiltMaxPenaltyPerSecond = 1f;
+    const float SimpleTurnAngleDegrees = .5f, SimpleTurnHoldSeconds = 2f, SimpleTurnTeethPenaltyPerSecond = .1f;
     float initialBearing, lastHeading, supportedTurn, restingFrontHeight, rearStartHeight;
+    float? previousFeeHeadingError;
     float teethClearSeconds = TeethReleaseSeconds;
     bool rearSupportedPreviously;
 
@@ -41,15 +44,37 @@ public sealed partial class WorksiteStageEpisode
         return fraction * SideTiltMaxPenaltyPerSecond * dt;
     }
 
-    float PivotReward(float dt)
+    float SimpleTurnReward(float dt)
     {
-        bool teeth = Rig.BucketTeethGrounded;
-        bool rearTouch = Rig.BucketRearGrounded && !teeth;
-        bool appoTurn = phase == 2 && !string.IsNullOrEmpty(pivotGoal);
-        float contactReward = rearTouch && !metrics.pivot_rear_contact && phase <= 2 ? 1f : 0f;
-        if (appoTurn) contactReward *= .05f;
-        metrics.pivot_rear_contact |= rearTouch;
-        metrics.pivot_rear_contact_reward += contactReward;
+        bool alignedAndStopped = metrics.bearing_error_deg <= SimpleTurnAngleDegrees && ChassisStopped();
+        held = alignedAndStopped ? held + dt : 0f;
+        if (held + .0001f < SimpleTurnHoldSeconds) return 0f;
+        Complete("turned_to_target");
+        return 1f;
+    }
+
+    float FeeHeadingReward(float dt, float signedBearing, bool hasBearing)
+    {
+        if (!hasBearing)
+        {
+            metrics.heading_hold_s = 0f;
+            return 0f;
+        }
+        float error = metrics.bearing_error_deg;
+        if (!previousFeeHeadingError.HasValue) metrics.initial_bearing_deg = initialBearing = signedBearing;
+        float progress = (previousFeeHeadingError.GetValueOrDefault(error) - error) /
+                         Mathf.Max(Mathf.Abs(initialBearing), FeeHeadingTolerance);
+        previousFeeHeadingError = error;
+
+        // Integration and pose conversion use the same float tolerances in Isaac.
+        metrics.heading_hold_s = error <= FeeHeadingTolerance + .00001f ? metrics.heading_hold_s + dt : 0f;
+        if (metrics.heading_hold_s + .00001f < FeeHeadingHoldSeconds) return progress;
+        Complete("heading_aligned");
+        return progress + 1f;
+    }
+
+    void RecordPivotEdgeContact(bool teeth, float dt)
+    {
         if (teeth)
         {
             if (teethClearSeconds + .0001f >= TeethReleaseSeconds)
@@ -60,6 +85,18 @@ public sealed partial class WorksiteStageEpisode
         {
             teethClearSeconds = Mathf.Min(TeethReleaseSeconds, teethClearSeconds + dt);
         }
+    }
+
+    float PivotReward(float dt)
+    {
+        bool teeth = Rig.BucketTeethGrounded;
+        bool rearTouch = Rig.BucketRearGrounded && !teeth;
+        bool appoTurn = phase == 2 && !string.IsNullOrEmpty(pivotGoal);
+        float contactReward = rearTouch && !metrics.pivot_rear_contact && phase <= 2 ? 1f : 0f;
+        if (appoTurn) contactReward *= .05f;
+        metrics.pivot_rear_contact |= rearTouch;
+        metrics.pivot_rear_contact_reward += contactReward;
+        RecordPivotEdgeContact(teeth, dt);
 
         // Retain the lift measurement in episodes.csv for comparing physical behaviour.
         bool onRear = Rig.BucketRearOnlySupported;
@@ -76,13 +113,14 @@ public sealed partial class WorksiteStageEpisode
             if (rearTouch) Complete("rear_contact");
             return contactReward;
         }
-        // Both ends of a credited rotation interval must have rear-only ground support.
+        // Bucket-assisted turning requires continuous rear support. FEE track turns can also make progress.
         float previousError = Mathf.Abs(Mathf.DeltaAngle(lastHeading, site.PivotGoalYaw));
         lastHeading = Rig.Heading;
         float error = metrics.bearing_error_deg;
         float initialError = Mathf.Abs(initialBearing);
         float previousTurn = supportedTurn;
-        bool turnedOnRear = UpdateRearTurn(ref supportedTurn, initialError, previousError, error, rearTurnInterval);
+        bool trackTurn = site.FeeEnabled && site.AppliedDrive >= BucketPivotArea.TrackLeft;
+        bool turnedOnRear = UpdateRearTurn(ref supportedTurn, initialError, previousError, error, rearTurnInterval || trackTurn);
         metrics.pivot_supported_turn_deg = supportedTurn;
         float scale = Mathf.Max(initialError, AngularTolerance);
         float reward = (supportedTurn - previousTurn) / scale;

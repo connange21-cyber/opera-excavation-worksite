@@ -10,6 +10,8 @@ public sealed partial class WorksiteStageEpisode
     readonly ExcavationWorksite site;
     readonly string stage;
     readonly string pivotGoal;
+    readonly bool simpleTurnTest;
+    readonly bool feeHeadingAlignment;
     readonly int phase;
     readonly float duration;
     readonly WorksiteRolloutMetrics metrics = new();
@@ -24,17 +26,18 @@ public sealed partial class WorksiteStageEpisode
     public string End { get; private set; }
     public string MetricsJson => JsonUtility.ToJson(metrics);
     public float PhaseScore => metrics.phase_score;
+    public float? HeadingHoldSeconds => feeHeadingAlignment ? metrics.heading_hold_s : (float?)null;
     public string PhaseName { get; }
     public string CombinedSkill { get; private set; } = "move";
 
     public WorksiteStageEpisode(ExcavationWorksite site, string stage, int seed, float seconds, int phase = 0,
-                                string pivotGoal = null)
+                                string pivotGoal = null, bool simpleTurnTest = false)
     {
         this.site = site ? site : throw new ArgumentNullException(nameof(site));
         if (!(seconds > 0) || !float.IsFinite(seconds)) throw new ArgumentOutOfRangeException(nameof(seconds));
         if (stage != "combined")
         {
-            var names = WorksiteJob.PhaseNames(stage);
+            var names = WorksiteJob.PhaseNames(stage, site.FeeEnabled);
             // Older/manual preview settings omit phase and demonstrate the complete skill.
             this.phase = phase == 0 ? names.Length : phase;
             if (this.phase < 1 || this.phase > names.Length) throw new ArgumentOutOfRangeException(nameof(phase));
@@ -42,8 +45,12 @@ public sealed partial class WorksiteStageEpisode
         }
         else PhaseName = "preview";
         this.stage = stage;
-        WorksiteJob.ValidatePivotGoal(stage, this.phase, pivotGoal);
+        feeHeadingAlignment = site.FeeEnabled && stage == "pivot";
+        WorksiteJob.ValidatePivotGoal(stage, this.phase, pivotGoal, site.FeeEnabled);
         this.pivotGoal = pivotGoal;
+        if (simpleTurnTest && (stage != "pivot" || this.phase != 2))
+            throw new ArgumentException("The simple turn test applies only to pivot phase 2.", nameof(simpleTurnTest));
+        this.simpleTurnTest = simpleTurnTest;
         duration = seconds;
         NeedsScoop = stage == "dump";
         site.BeginStage(seed, stage, this.phase);
@@ -72,6 +79,8 @@ public sealed partial class WorksiteStageEpisode
 
     public void Observe(float[] destination) => site.Observe(destination, site.AppliedDrive, Mathf.Clamp01(1f - elapsed / duration));
 
+    internal void ObservePivotHeading(float[] destination) => site.WritePivotHeadingObservation(destination);
+
     public void Apply(int driveAction, int jointAction, bool pivotOption = false)
         => site.SetCommand(driveAction, jointAction, pivotOption);
 
@@ -86,10 +95,16 @@ public sealed partial class WorksiteStageEpisode
             if (settleTime + .0001f < .6f) return 0f;
             Settling = false;
             startPosition = Rig.Chassis.position;
-            SetEpisodeGoal();
+            if (stage == "drive" && phase == 2)
+            {
+                Map.AlignDriveParkGoal();
+                TargetZone(Map.DigZone);
+            }
+            else SetEpisodeGoal();
             startDistance = prevDistance = BoxDistance(startPosition, Map.DigZone);
             prevTipDistance = BoxDistance(Map.Tip.position, Map.DigZone);
-            initialBearing = BearingError();
+            initialBearing = BearingError(out bool hasInitialBearing);
+            if (feeHeadingAlignment && hasInitialBearing) previousFeeHeadingError = Mathf.Abs(initialBearing);
             metrics.initial_distance_m = startDistance; // Horizontal distance to the A footprint.
             metrics.initial_bearing_deg = initialBearing; // Signed bearing to its center at the settled pose.
             lastHeading = Rig.Heading;
@@ -109,14 +124,22 @@ public sealed partial class WorksiteStageEpisode
         elapsed += dt;
         metrics.elapsed_s = elapsed;
         metrics.distance_m = BoxDistance(Rig.Chassis.position, Map.DigZone);
-        metrics.bearing_error_deg = Mathf.Abs(BearingError());
+        float signedBearing = BearingError(out bool hasBearing);
+        metrics.bearing_error_deg = Mathf.Abs(signedBearing);
         if (stage == "scoop" && phase == 1) MeasureScoopAlignment();
         bool wasSetup = NeedsScoop;
-        float sideTiltPenalty = 0f;
-        if (stage == "pivot")
+        float pivotPenalty = 0f;
+        if (simpleTurnTest)
         {
-            sideTiltPenalty = PivotSideTiltPenalty(Rig.SideTiltDegrees, dt);
-            metrics.pivot_side_tilt_penalty += sideTiltPenalty;
+            bool teeth = Rig.BucketTeethGrounded;
+            RecordPivotEdgeContact(teeth, dt);
+            pivotPenalty = teeth ? SimpleTurnTeethPenaltyPerSecond * dt : 0f;
+            metrics.pivot_edge_penalty += pivotPenalty;
+        }
+        else if (stage == "pivot" && !feeHeadingAlignment)
+        {
+            pivotPenalty = PivotSideTiltPenalty(Rig.SideTiltDegrees, dt);
+            metrics.pivot_side_tilt_penalty += pivotPenalty;
         }
         var pos = Rig.Chassis.position - Map.transform.position;
         if (!float.IsFinite(pos.sqrMagnitude) || Mathf.Abs(pos.x) > 14f || Mathf.Abs(pos.z) > 14f ||
@@ -124,15 +147,19 @@ public sealed partial class WorksiteStageEpisode
         {
             End = wasSetup ? "setup_unstable" : "unstable";
             metrics.phase_score = 0f;
+            metrics.heading_hold_s = 0f;
             Apply(StraightDriveTraining.Brake, BucketPivotArea.Hold);
-            return -sideTiltPenalty;
+            return -pivotPenalty;
         }
         float reward;
         switch (stage)
         {
             case "drive": reward = DriveReward(dt); break;
             case "move": reward = MoveReward(dt); break;
-            case "pivot": reward = PivotReward(dt) - sideTiltPenalty; break;
+            case "pivot":
+                if (feeHeadingAlignment) reward = FeeHeadingReward(dt, signedBearing, hasBearing);
+                else reward = (simpleTurnTest ? SimpleTurnReward(dt) : PivotReward(dt)) - pivotPenalty;
+                break;
             default:
                 float payload = Map.Soil.TrainingPayloadM3(out double sourceM3);
                 metrics.payload_a_m3 = (float)sourceM3;
@@ -151,18 +178,22 @@ public sealed partial class WorksiteStageEpisode
     // 1-2와 3-1은 동일한 실제 정차 판정을 쓴다.
     bool ParkedForHold(float dt)
     {
-        bool parked = metrics.distance_m <= ParkDistance && site.AppliedDrive == StraightDriveTraining.Brake &&
-            Vector3.ProjectOnPlane(Rig.Chassis.linearVelocity, Vector3.up).magnitude <= StopSpeed &&
-            Mathf.Abs(Rig.Chassis.angularVelocity.y * Mathf.Rad2Deg) <= StopAngularSpeed && Rig.GroundedCount >= 4;
+        bool parked = metrics.distance_m <= ParkDistance && ChassisStopped() && Rig.GroundedCount >= 4;
         held = parked ? held + dt : 0f;
         return held + .0001f >= HoldSeconds;
     }
 
+    bool ChassisStopped() => site.AppliedDrive == StraightDriveTraining.Brake &&
+        Vector3.ProjectOnPlane(Rig.Chassis.linearVelocity, Vector3.up).magnitude <= StopSpeed &&
+        Mathf.Abs(Rig.Chassis.angularVelocity.y * Mathf.Rad2Deg) <= StopAngularSpeed;
+
     void Complete(string reason) { metrics.phase_score = 1f; Success = true; End = reason; }
 
-    float BearingError()
+    float BearingError(out bool hasDirection)
     {
-        // In the pivot task, translating the chassis cannot earn heading progress.
+        if (feeHeadingAlignment) return site.LivePivotBearingErrorDegrees(out hasDirection);
+        hasDirection = true;
+        // Bucket-assisted pivot episodes measure progress against the initial heading reference.
         if (stage == "pivot") return Mathf.DeltaAngle(Rig.Heading, site.PivotGoalYaw);
         var delta = site.TravelTarget - Rig.Chassis.position;
         return Mathf.DeltaAngle(Rig.Heading, Mathf.Atan2(delta.x, delta.z) * Mathf.Rad2Deg);

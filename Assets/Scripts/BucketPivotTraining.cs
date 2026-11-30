@@ -360,7 +360,7 @@ public sealed class BucketPivotTraining : MonoBehaviour
             state.SignedError = Mathf.DeltaAngle(rig.Heading, referenceYaw);
         }
 
-        public void Tick(float dt)
+        public void Tick(float dt, bool trackTurning = false)
         {
             var rig = state.Rig;
             state.Time += dt;
@@ -369,7 +369,7 @@ public sealed class BucketPivotTraining : MonoBehaviour
             state.SignedError = Mathf.DeltaAngle(rig.Heading, referenceYaw);
             bool supported = rig.BucketRearOnlySupported;
             bool turnedOnRear = WorksiteStageEpisode.UpdateRearTurn(ref state.TurnOnBucket, Mathf.Abs(state.Offset),
-                previousError, Mathf.Abs(state.SignedError), supported && state.WasSupported);
+                previousError, Mathf.Abs(state.SignedError), trackTurning || (supported && state.WasSupported));
             state.WasSupported = supported;
             state.FinalTurn = Mathf.DeltaAngle(state.StartHeading, rig.Heading);
             bool aligned = turnedOnRear && WorksiteStageEpisode.PivotLanded(rig, state.Start);

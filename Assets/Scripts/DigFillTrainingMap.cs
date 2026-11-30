@@ -55,7 +55,7 @@ public sealed class DigFillTrainingMap : MonoBehaviour
     TerrainData ground;
     Vector3 moundCenter, pitCenter;
     float moundRadius = MoundRadius, pitRadius = PitRadius, moundHeight = 1f, pitDepth = 1f;
-    float chassisYaw;
+    float chassisYaw, driveParkOffset;
     Vector3 initialJointOffset;
     float[,] initialHeights;
     LineRenderer cutOutline, fillOutline;
@@ -136,7 +136,7 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         ApplyLayout();
     }
 
-    internal void ResetStageLayout(int seed, string stage, int phase)
+    internal void ResetStageLayout(int seed, string stage, int phase, bool fee = false)
     {
         var rng = new System.Random(seed);
         float Draw(float min, float max) => Mathf.Lerp(min, max, (float)rng.NextDouble());
@@ -151,11 +151,12 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         initialJointOffset = Vector3.zero;
         if (navigation)
         {
-            bool straight = stage == "drive" && phase == 1 || stage == "move" && rng.Next(4) == 0;
+            bool straight = stage == "drive" || stage == "move" && rng.Next(4) == 0;
             float bearing = straight ? rng.Next(2) * 180f : Draw(-180f, 180f);
-            if (stage == "pivot" && phase >= 2)
+            if (stage == "pivot" && (fee || phase >= 2))
                 bearing = (rng.Next(2) == 0 ? -1f : 1f) * Draw(12f, 180f);
             float radius = stage == "move" ? Draw(4f, 9f) : Draw(5f, 8f);
+            if (stage == "drive" && phase == 2) driveParkOffset = bearing == 0f ? radius : -radius;
             var cut = Point(radius, chassisYaw + bearing);
             // The terrain volume tracker requires two separate footprints. B is inactive in these phases.
             if (!TryLayout(cut, -cut)) throw new InvalidOperationException("Navigation goal is outside the worksite.");
@@ -209,6 +210,21 @@ public sealed class DigFillTrainingMap : MonoBehaviour
             }
         }
         ApplyLayout();
+    }
+
+    // The free chassis can shift while its suspension settles. Fix A on its actual travel axis
+    // before the first policy action, keeping the sampled forward/reverse distance.
+    internal void AlignDriveParkGoal()
+    {
+        Vector3 local = Rig.Chassis.position - transform.position;
+        Vector3 forward = Rig.Chassis.transform.forward;
+        var center = new Vector2(local.x, local.z);
+        var offset = new Vector2(forward.x, forward.z).normalized * driveParkOffset;
+        if (!TryLayout(center + offset, center - offset))
+            throw new InvalidOperationException("Settled drive parking goal is outside the worksite.");
+        Soil.RepositionTrainingBoxes(DigZone, FillZone);
+        PositionOutline(cutOutline, DigZone);
+        PositionOutline(fillOutline, FillZone);
     }
 
     void SetTerrainProfile(bool virtualGoal)

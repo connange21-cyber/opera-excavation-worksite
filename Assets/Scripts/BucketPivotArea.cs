@@ -7,6 +7,7 @@ using UnityEngine;
 public sealed class BucketPivotArea : MonoBehaviour
 {
     public const int JointCount = 4, ActionCount = 9;
+    public const int TrackLeft = 3, TrackRight = 4;
     public const int Hold = 0, BoomPress = 1, BoomLift = 2, ArmPlus = 3, ArmMinus = 4,
                      BucketPlus = 5, BucketMinus = 6, SwingPositive = 7, SwingNegative = 8;
     public const float StartBoom = -27f, PressLimit = 7f;
@@ -173,7 +174,7 @@ public sealed class BucketPivotArea : MonoBehaviour
         {
             StraightDriveTraining.Forward => StraightDriveTraining.TargetSpeed,
             StraightDriveTraining.Reverse => -StraightDriveTraining.TargetSpeed,
-            StraightDriveTraining.Brake => 0f,
+            StraightDriveTraining.Brake or TrackLeft or TrackRight => 0f,
             _ => throw new ArgumentOutOfRangeException(nameof(driveAction))
         };
         if (jointAction >= 1 && jointAction <= 6)
@@ -196,7 +197,15 @@ public sealed class BucketPivotArea : MonoBehaviour
         // can release the parked tracks for a worksite pivot. Recheck after every physics step.
         SetSwingSpeed(jointAction == 7 ? -SwingRate : jointAction == 8 ? SwingRate : 0f,
             allowBrakeRelease: allowBrakeRelease && BucketRearOnlySupported);
-        tracks.SetDriveTarget(speed, 0f);
+        tracks.SetDriveTarget(speed, driveAction == TrackLeft ? .6f : driveAction == TrackRight ? -.6f : 0f);
+    }
+
+    public void ApplyTrackTurnAssist(int track, float rateDegS, float maxTorqueNm, float gainNmS)
+    {
+        if ((track != TrackLeft && track != TrackRight) || GroundedCount < 2) return;
+        float targetRadS = (track == TrackLeft ? -1f : 1f) * rateDegS * Mathf.Deg2Rad;
+        float torque = Mathf.Clamp((targetRadS - Chassis.angularVelocity.y) * gainNmS, -maxTorqueNm, maxTorqueNm);
+        Chassis.AddTorque(Vector3.up * torque, ForceMode.Force);
     }
 
     void SetSwingSpeed(float speed, bool allowBrakeRelease)

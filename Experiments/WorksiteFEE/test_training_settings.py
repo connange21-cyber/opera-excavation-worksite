@@ -1,0 +1,45 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from Experiments.IsaacPivot.policy import WorksitePolicy, save_unity
+from Experiments.IsaacPivot.train import arguments
+from .fee_model import load_settings, sample_soil, TRAINING_SOIL_PRESET
+
+
+class TrainingSoilSettingsTest(unittest.TestCase):
+    def resolved(self, flags):
+        args = arguments(["--step", "4A-2", "--fee", *flags])
+        return load_settings(args.fee_settings, training_preset=getattr(args, "fee_training_preset", None))
+
+    def test_new_runs_and_resume_use_current_soil_but_old_preview_uses_its_own_material(self):
+        fresh = self.resolved([])
+        self.assertEqual(fresh["mound_height_m"], [.70, 1.40])
+        for episode in range(12):
+            sample = sample_soil(fresh, 42, episode)
+            self.assertEqual((sample.cohesion_pa, sample.friction_deg), (0., 0.))
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = dict(load_settings(), density_kg_m3=1550.)
+            (root / "fee-settings.json").write_text(json.dumps(old), encoding="utf-8")
+            policy = save_unity(root / "checkpoints/episode-12/policy.bin", WorksitePolicy("scoop", fee=True), 12)
+            self.assertEqual(self.resolved(["--preview", str(policy)]), old)
+            resumed = self.resolved(["--resume", str(policy)])
+            self.assertEqual(resumed["profiles"], fresh["profiles"])
+            self.assertEqual(resumed["mound_height_m"], fresh["mound_height_m"])
+            self.assertEqual(resumed["density_kg_m3"], 1550.)
+            (root / "fee-settings.json").write_text(json.dumps(resumed), encoding="utf-8")
+            self.assertEqual(self.resolved(["--preview", str(policy)]), resumed)
+
+    def test_explicit_settings_and_height_validation(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            explicit = dict(load_settings(), mound_height_m=[1.1, 1.1])
+            path.write_text(json.dumps(explicit), encoding="utf-8")
+            self.assertEqual(self.resolved(["--fee-settings", str(path)]), explicit)
+            self.assertEqual(self.resolved(["--fee-settings", str(TRAINING_SOIL_PRESET)]), self.resolved([]))
+            for bounds in ([-1, 1], [2, 1], [0, float("inf")], [False, 1], [1], "1,2"):
+                path.write_text(json.dumps({"mound_height_m": bounds}), encoding="utf-8")
+                with self.subTest(bounds=bounds), self.assertRaisesRegex(ValueError, "mound_height_m"):
+                    load_settings(path)

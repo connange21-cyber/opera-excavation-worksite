@@ -15,6 +15,21 @@ public class BucketRocks : MonoBehaviour
     [Tooltip("Extra cutting zones in the same bucket frame, e.g. a shallower section near the upper lip.")]
     public Bounds[] additionalCuttingZones = System.Array.Empty<Bounds>();
     SoilParticleSettings soil;
+    Matrix4x4 previousCutFrame;
+    bool hasCutFrame;
+
+    void FixedUpdate()
+    {
+        hasCutFrame = soil && soil.Fee != null;
+        if (hasCutFrame) previousCutFrame = (cuttingFrame ? cuttingFrame : transform).localToWorldMatrix;
+    }
+
+    internal Vector3 ContactTravel(Vector3 worldPoint)
+    {
+        if (!hasCutFrame) return Vector3.zero;
+        var frame = cuttingFrame ? cuttingFrame : transform;
+        return worldPoint - previousCutFrame.MultiplyPoint3x4(frame.InverseTransformPoint(worldPoint));
+    }
 
     // Training rigs bind their own terrain before the bucket is activated.
     public void BindSoil(SoilParticleSettings owner) => soil = owner;
@@ -71,6 +86,11 @@ public class BucketRocks : MonoBehaviour
     private void OnCollisionStay(Collision other)
     {
         if (soil) soil.OnBucketCollision(other, this);
+    }
+
+    private void OnCollisionEnter(Collision other)
+    {
+        if (soil && soil.Fee != null) soil.OnBucketCollision(other, this);
     }
 
     private void OnDrawGizmosSelected()

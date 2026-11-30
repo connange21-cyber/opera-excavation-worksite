@@ -1,0 +1,19 @@
+{
+  "blade_width_m": 0.70,
+  "rake_deg": 65.0,
+  "interface_friction_deg": 12.0,
+  "density_kg_m3": 1600.0,
+  "gravity_m_s2": 9.81,
+  "surcharge_pa": 0.0,
+  "tangential_stiffness_n_m": 200000.0,
+  "normal_stiffness_n_m": 60000.0,
+  "normal_damping_ns_m": 400.0,
+  "max_indent_force_n": 45000.0,
+  "turn_rate_deg_s": 15.0,
+  "turn_max_torque_nm": 75000.0,
+  "turn_gain_nm_s": 300000.0,
+  "profiles": [
+    {"name": "loose", "cohesion_pa": [500.0, 2000.0], "friction_deg": [22.0, 30.0]},
+    {"name": "firm", "cohesion_pa": [45000.0, 80000.0], "friction_deg": [32.0, 39.0]}
+  ]
+}

@@ -17,3 +17,6 @@
 *.suo
 *.tmp
 *.unitypackage
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
