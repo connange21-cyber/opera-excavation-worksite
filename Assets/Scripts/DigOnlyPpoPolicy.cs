@@ -7,13 +7,14 @@ public sealed class DigOnlyPpoPolicy
 {
     const int Hidden = 24, Epochs = 4;
     const int LegacyOutputs = DigFillPolicy.ActionCount + 1;
-    const float Gamma = .99f, Lambda = .95f, Clip = .5f, Rate = .003f;
+    const float Gamma = .99f, Lambda = .95f;
     const int Magic = 0x31505044;
     const int BucketPivotMagic = 0x31564950; // PIV1, including the pivot action-space size
     const int GroundNavigationMagic = 0x3156414E; // NAV1
     const int PivotDriveManagerMagic = 0x3152474D; // MGR1 (38 inputs, drive/pivot)
     const int WorksiteMagic = 0x33535740; // v3 has a distinct signature even for the two-option manager.
     readonly int inputs, stride, outputStart, outputCount, actionCount, checkpointMagic;
+    readonly float learningRate, clipEpsilon;
     readonly float[] weights, gradient, first, second;
     readonly float[] hidden = new float[Hidden], probabilities;
     uint rng;
@@ -63,6 +64,9 @@ public sealed class DigOnlyPpoPolicy
     DigOnlyPpoPolicy(int inputs, int seed, int actionCount, int checkpointMagic)
     {
         this.checkpointMagic = checkpointMagic;
+        // Match the Isaac FEE learning rate and probability-ratio clip during Unity fine-tuning.
+        learningRate = IsFee ? .0001f : .003f;
+        clipEpsilon = IsFee ? .2f : .5f;
         outputCount = IsWorksite || checkpointMagic == GroundNavigationMagic || checkpointMagic == PivotDriveManagerMagic
             ? actionCount + 1 : LegacyOutputs;
         if (actionCount < 2 || actionCount >= outputCount) throw new ArgumentOutOfRangeException(nameof(actionCount));
@@ -214,7 +218,7 @@ public sealed class DigOnlyPpoPolicy
     {
         float value = Forward(step.Observation);
         float ratio = (float)Math.Exp(Math.Max(-20, Math.Min(20, LogProbability(step.Action) - step.LogProbability)));
-        bool clipped = advantage >= 0 ? ratio > 1 + Clip : ratio < 1 - Clip;
+        bool clipped = advantage >= 0 ? ratio > 1 + clipEpsilon : ratio < 1 - clipEpsilon;
         float actor = clipped ? 0 : ratio * advantage;
         float critic = .5f * (step.Return - value);
         int valueRow = Output(outputCount - 1);
@@ -242,7 +246,7 @@ public sealed class DigOnlyPpoPolicy
     void Update(int count)
     {
         steps++;
-        float rate = (float)(Rate * Math.Sqrt(1 - Math.Pow(.999, steps)) / (1 - Math.Pow(.9, steps)));
+        float rate = (float)(learningRate * Math.Sqrt(1 - Math.Pow(.999, steps)) / (1 - Math.Pow(.9, steps)));
         for (int i = 0; i < weights.Length; i++)
         {
             float g = gradient[i] / count;

@@ -1,4 +1,4 @@
-"""Launch the numbered FEE notebooks using the project's installed Isaac runtime."""
+"""Launch the numbered FEE notebooks for Isaac and Unity."""
 
 from datetime import datetime
 import json
@@ -28,6 +28,31 @@ def _settings_arg(path):
     if not path.is_file():
         raise ValueError(f"설정 JSON 파일을 선택하세요. {path}")
     return ["--fee-settings", str(path)]
+
+
+def run_unity_scoop(*, policy=None, additional_episodes=1000, workers=4, batch_size=16,
+                    seconds=120, speed=100, seed=42, save_every=100, eval_every=0, settings=None,
+                    rebuild=False):
+    """Fine-tune an Isaac or Unity FEE scoop policy in the Unity 4A-5 environment."""
+    isaac_runs = RESULTS / "runs/4A-5"
+    initialdir = isaac_runs if isaac_runs.is_dir() else ROOT / "Training/WorksiteFEE/Examples/scoop"
+    source = _policy_file(policy, "Unity 4A-5 FEE scoop", initialdir=initialdir)
+    command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "RemoteSigned",
+               "-File", str(ROOT / "Train-WorksitePPO.ps1"), "-Fee", "-Stage", "scoop", "-Phase", "5",
+               "-ResumeFrom", str(source), "-AdditionalEpisodes", str(additional_episodes),
+               "-Workers", str(workers), "-BatchSize", str(batch_size), "-EpisodeSeconds", str(seconds),
+               "-TimeScale", str(speed), "-Seed", str(seed), "-SaveEvery", str(save_every),
+               "-EvalEvery", str(eval_every)]
+    if settings is not None:
+        command.extend(["-FeeSettings", str((ROOT / Path(settings).expanduser()).resolve(strict=True))])
+    if rebuild:
+        command.append("-Rebuild")
+    train_phase = run_path(str(ROOT / "Training/worksite_phase.py"))["train_phase"]
+    run_dir = train_phase(command)
+    if run_dir is None or not all((run_dir / name).is_file() for name in ("policy.bin", "episodes.csv", "fee-settings.json")):
+        raise RuntimeError(f"Unity 학습 결과를 확인하세요. 실행 폴더  {run_dir}")
+    print(f"Unity 보정 정책  {run_dir / 'policy.bin'}\n회차별 결과  {run_dir / 'episodes.csv'}", flush=True)
+    return run_dir
 
 
 def run_stage(*, step, mode="train", policy=None, children=None, envs=4, episodes=1000,

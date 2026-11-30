@@ -19,6 +19,8 @@ public sealed class WorksiteFeeSoil
     [Serializable] public sealed class Settings
     {
         public float blade_width_m, rake_deg, interface_friction_deg, density_kg_m3, gravity_m_s2, surcharge_pa;
+        public float[] interface_friction_rad_range;
+        public string failure_angle_model;
         public float normal_stiffness_n_m, tangential_stiffness_n_m;
         public float turn_rate_deg_s, turn_max_torque_nm, turn_gain_nm_s;
         public Profile[] profiles;
@@ -33,36 +35,45 @@ public sealed class WorksiteFeeSoil
 
     readonly DigFillTrainingMap map;
     readonly Settings settings;
-    float gravityFactor, cohesionFactor, projection, wedgeLengthPerDepth;
+    const string ApproximateFailureAngle = "vt_6_11";
+    // Centre tooth, working-face heel midpoint minus nose midpoint, in bucket_link
+    // coordinates, measured on zx120-bucket.dae (Mesh_010 vertices 452/453 and 468/469).
+    static readonly Vector3 Zx120FaceTangent = new(0, -.079434f, -.061993f);
+    static readonly double[] CotBeta = SlipCotangents(0);
+    static readonly double MaxForwardAngle = Math.Acos(1e-6) * 180 / Math.PI;
+    double[] cotBetaPhi;
+    double cosInterface, sinInterface;
+    float projection;
     Vector3 nativeImpulse, terrainImpulse;
     readonly float[] targetsBeforeDrive = new float[3];
     int step, shearStep = -2;
     BucketRocks shearBucket;
-    Vector3 elasticTravel;
-    // Keep fractional failed volume at the heightmap cell where the edge mobilized it.
-    sealed class FailedSlice
+    Vector3 elasticTravel, lastSweepDirection;
+    // A terrain collider can block a commanded sweep. Bound its unresolved advance
+    // to one indentation per side of the cell until the physical tooth follows it down.
+    sealed class DrivenFace
     {
-        public float largestWedge, inferredTravel, lowestToothY;
-        public double volume;
+        public Vector3 firstDirection, toothInBucket;
+        public float forwardAdvance, reverseAdvance, lowestToothY;
     }
-    readonly Dictionary<Vector2Int, FailedSlice> failed = new();
-    FailedSlice activeSlice;
-    Vector2Int activeCell;
-    // A particle removes a 3 × 3 patch from the terrain. Only combine fractional
-    // slices within that footprint, and only debit them after terrain removal succeeds.
-    static readonly Vector2Int[] neighbours = {
-        Vector2Int.left, Vector2Int.right, Vector2Int.up, Vector2Int.down,
-        new(-1,-1), new(-1,1), new(1,-1), new(1,1)
-    };
+    readonly Dictionary<Vector2Int, DrivenFace> drivenFaces = new();
     public string ProfileName { get; private set; }
     public float CohesionPa { get; private set; }
     public float FrictionDeg { get; private set; }
+    public double InterfaceFrictionRad { get; private set; }
+    public float FailureAngleDeg { get; private set; }
+    public bool HasContactAngles { get; private set; }
+    public float ContactRakeDeg { get; private set; }
+    public float SurfaceSlopeDeg { get; private set; }
+    internal Vector2 FaceInSection { get; private set; }
+    public float GravityFactor { get; private set; }
+    public float CohesionFactor { get; private set; }
+    public float SurchargeFactor => 2 * GravityFactor;
     public float DensityKgM3 => settings.density_kg_m3;
     public float RequiredN { get; private set; }
     public float AvailableN { get; private set; }
     public float AddedShearN { get; private set; }
     public bool Yielded { get; private set; }
-    public Vector3 CutSurfacePoint { get; private set; }
     public Vector3 MeasuredForce => nativeImpulse / Time.fixedDeltaTime;
 
     static uint Draw(int seed, int episode, int index)
@@ -97,10 +108,20 @@ public sealed class WorksiteFeeSoil
             if (!file) throw new InvalidOperationException("Missing Assets/Resources/WorksiteFEE/settings.json");
             settingsJson = file.text;
         }
-        var settings = JsonUtility.FromJson<Settings>(settingsJson);
-        if (settings?.profiles == null || settings.profiles.Length == 0 || !(settings.blade_width_m > 0) ||
+        var settings = new Settings();
+        JsonUtility.FromJsonOverwrite(settingsJson, settings);
+        if (settings.profiles == null || settings.profiles.Length == 0 || !(settings.blade_width_m > 0) ||
             !(settings.density_kg_m3 > 0) || !(settings.gravity_m_s2 > 0))
             throw new InvalidOperationException("Invalid FEE blade or material settings.");
+        if (!(settings.rake_deg > 0 && settings.rake_deg <= 90 &&
+              settings.interface_friction_deg >= 0 && settings.interface_friction_deg < 90))
+            throw new InvalidOperationException("Invalid FEE reference rake or interface friction angle.");
+        var range = settings.interface_friction_rad_range;
+        if (range != null && !(range.Length == 2 && range[0] >= 0 && range[0] <= range[1] && range[1] < Math.PI / 2))
+            throw new InvalidOperationException("FEE interface_friction_rad_range must be two ordered angles in [0, π/2) radians.");
+        if (!string.IsNullOrEmpty(settings.failure_angle_model) &&
+            settings.failure_angle_model != "minimum_ng" && settings.failure_angle_model != ApproximateFailureAngle)
+            throw new InvalidOperationException($"Unknown FEE failure angle model: {settings.failure_angle_model}.");
         // Older Unity-only material snapshots may omit the Isaac normal stiffness.
         if (settings.normal_stiffness_n_m == 0f) settings.normal_stiffness_n_m = 60000f;
         if (!float.IsFinite(settings.normal_stiffness_n_m) || settings.normal_stiffness_n_m <= 0)
@@ -143,38 +164,99 @@ public sealed class WorksiteFeeSoil
         }
         if (!float.IsFinite(cohesion) || cohesion < 0 || !float.IsFinite(friction) || friction < 0 || friction >= 90)
             throw new ArgumentException("점착력은 0 이상의 유한한 값(kPa), 내부마찰각은 0° 이상 90° 미만이어야 합니다.");
-        double rho = settings.rake_deg * Math.PI / 180, delta = settings.interface_friction_deg * Math.PI / 180;
-        double bestNg = double.PositiveInfinity, nc = 0, wedgeWidth = 0;
-        for (int deg = 1; deg < 90; ++deg)
+        var range = settings.interface_friction_rad_range;
+        InterfaceFrictionRad = range == null
+            ? settings.interface_friction_deg * Math.PI / 180
+            : range[0] + ((double)range[1] - range[0]) * ((Draw(seed, episode, 5) >> 8) / 16777216.0);
+        cosInterface = Math.Cos(InterfaceFrictionRad);
+        sinInterface = Math.Sin(InterfaceFrictionRad);
+        double[] cotSlip = settings.failure_angle_model == ApproximateFailureAngle ? null : SlipCotangents(friction);
+        // Preserve the archived tool/material reference for standalone material queries.
+        // A live cut always solves again at the measured angle before testing the load.
+        float reference = settings.rake_deg * Mathf.Deg2Rad;
+        var referenceFace = new Vector2(-Mathf.Cos(reference), Mathf.Sin(reference));
+        if (!SolveWedge(settings.rake_deg, 0f, referenceFace, friction, cotSlip))
         {
-            double beta = deg * Math.PI / 180;
-            double cotB = 1 / Math.Tan(beta), cotBP = 1 / Math.Tan(beta + friction * Math.PI / 180);
-            double divisor = Math.Cos(rho + delta) + Math.Sin(rho + delta) * cotBP;
-            double width = 1 / Math.Tan(rho) + cotB;
-            if (divisor <= 1e-8 || width <= 0) continue;
-            double ng = width / (2 * divisor);
-            if (ng >= bestNg) continue;
-            bestNg = ng;
-            nc = (1 + cotB * cotBP) / divisor;
-            wedgeWidth = width;
+            FaceInSection = referenceFace;
+            GravityFactor = CohesionFactor = FailureAngleDeg = projection = 0f;
         }
-        if (!double.IsFinite(bestNg)) throw new InvalidOperationException("No admissible FEE failure wedge.");
-        bool rankineLimit = Math.Abs(settings.rake_deg - 90f) < 1e-8 &&
-                            friction == 0 && settings.interface_friction_deg == 0;
-        // Commit together after wedge validation. Detached grains and per-cell fracture history survive a live edit.
         ProfileName = name;
         CohesionPa = cohesion;
         FrictionDeg = friction;
-        gravityFactor = rankineLimit ? .5f : (float)bestNg;
-        cohesionFactor = rankineLimit ? 2f : (float)nc;
-        projection = (float)Math.Sin(rho + delta);
-        wedgeLengthPerDepth = rankineLimit ? 1f : (float)wedgeWidth;
+        cotBetaPhi = cotSlip;
+        HasContactAngles = false;
         elasticTravel = Vector3.zero;
     }
 
+    static double[] SlipCotangents(float frictionDeg)
+    {
+        var values = new double[90];
+        for (int beta = 1; beta < 90; beta++)
+            values[beta] = 1 / Math.Tan((beta + (double)frictionDeg) * Math.PI / 180);
+        return values;
+    }
+
+    bool SolveWedge(float rakeDeg, float slopeDeg, Vector2 face, float frictionDeg, double[] cotSlip)
+    {
+        if (!(rakeDeg > 0 && rakeDeg <= 90)) return false;
+        double rho = rakeDeg * Math.PI / 180, delta = InterfaceFrictionRad;
+        // In the travel/up section t=(x,y) points from toe to heel. The normal
+        // facing into the cut has horizontal component -abs(y). R=n*cosδ+t*sinδ
+        // consequently gives the same world direction on any slope for a fixed blade.
+        double horizontal = Math.Abs(face.y) * cosInterface - face.x * sinInterface;
+        if (!(horizontal > 1e-6)) return false;
+        double cos = Math.Cos(rho + delta), sin = Math.Sin(rho + delta), cotRho = 1 / Math.Tan(rho);
+        double bestNg = double.PositiveInfinity, nc = 0, failureAngle = 0;
+        // The wedge ahead of a horizontal cutting stroke must emerge in front of
+        // the toe. A local beta that passes the world vertical points back into the tool.
+        double forwardLimit = MaxForwardAngle - slopeDeg;
+        if (settings.failure_angle_model == ApproximateFailureAngle)
+        {
+            // VT chapter 6, eq. 6-11. Our rake and beta are relative to the local soil tangent.
+            double betaDeg = 90 - .5 * (rakeDeg + delta * 180 / Math.PI + frictionDeg);
+            if (!(betaDeg > 0 && betaDeg < forwardLimit)) return false;
+            double beta = betaDeg * Math.PI / 180;
+            Consider(betaDeg, 1 / Math.Tan(beta), 1 / Math.Tan(beta + frictionDeg * Math.PI / 180));
+        }
+        else
+        {
+            // Preserve the minimum-Nγ solver for previously archived material settings.
+            int lastBeta = Math.Min(89, (int)Math.Ceiling(forwardLimit) - 1);
+            for (int deg = 1; deg <= lastBeta; ++deg)
+                Consider(deg, CotBeta[deg], cotSlip[deg]);
+            if (rakeDeg == 90f && frictionDeg == 0 && delta == 0 && lastBeta > 0)
+            {
+                // At the frictionless Rankine limit all planes tie for Nγ; choose minimum Nc.
+                int deg = Math.Min(45, lastBeta);
+                failureAngle = deg;
+                bestNg = .5;
+                nc = CotBeta[deg] + 1 / CotBeta[deg];
+            }
+        }
+        if (!double.IsFinite(bestNg)) return false;
+        GravityFactor = (float)bestNg;
+        CohesionFactor = (float)nc;
+        FaceInSection = face;
+        projection = (float)horizontal;
+        FailureAngleDeg = (float)failureAngle;
+        return true;
+
+        void Consider(double deg, double cotB, double cotBP)
+        {
+            double divisor = cos + sin * cotBP;
+            double width = cotRho + cotB;
+            if (divisor <= 1e-8 || width <= 0) return;
+            double ng = width / (2 * divisor);
+            if (ng >= bestNg) return;
+            bestNg = ng;
+            nc = (1 + cotB * cotBP) / divisor;
+            failureAngle = deg;
+        }
+    }
+
     public float HorizontalLimitN(float depth) => depth <= 0 ? 0 : projection * settings.blade_width_m *
-        (settings.density_kg_m3 * settings.gravity_m_s2 * depth * depth * gravityFactor +
-         CohesionPa * depth * cohesionFactor + settings.surcharge_pa * depth * 2 * gravityFactor);
+        (settings.density_kg_m3 * settings.gravity_m_s2 * depth * depth * GravityFactor +
+         CohesionPa * depth * CohesionFactor + settings.surcharge_pa * depth * SurchargeFactor);
 
     public void ApplyTrackTurnAssist(BucketPivotArea rig, int track)
         => rig.ApplyTrackTurnAssist(track, settings.turn_rate_deg_s, settings.turn_max_torque_nm, settings.turn_gain_nm_s);
@@ -182,13 +264,45 @@ public sealed class WorksiteFeeSoil
     // Called after policy observation, just before the next PhysX simulation.
     public void BeginStep()
     {
+        HasContactAngles = false;
         Yielded = false;
-        activeSlice = null;
         nativeImpulse = terrainImpulse = Vector3.zero;
         RequiredN = AvailableN = AddedShearN = 0;
         step++;
         for (int i = 0; i < targetsBeforeDrive.Length; i++)
             if (map.Joints[i]) targetsBeforeDrive[i] = map.Joints[i].xDrive.target;
+    }
+
+    internal bool UpdateContactAngles(BucketRocks bucket, Vector3 point, Vector3 horizontalDirection)
+    {
+        HasContactAngles = false;
+        horizontalDirection.y = 0;
+        if (horizontalDirection.sqrMagnitude < 1e-10f) return false;
+        horizontalDirection.Normalize();
+        var frame = bucket.cuttingFrame ? bucket.cuttingFrame : bucket.transform;
+        // Plain calibration blades have their working face along local up.
+        Vector3 face = map.Joints[2] && frame == map.Bucket ? frame.TransformVector(Zx120FaceTangent) : frame.up;
+        float x = Vector3.Dot(face, horizontalDirection), y = face.y;
+        if (x*x + y*y < 1e-10f) return false;
+        var terrain = map.Surface;
+        var data = terrain.terrainData;
+        Vector3 local = point - terrain.transform.position, spacing = data.heightmapScale;
+        int last = data.heightmapResolution - 1;
+        float gx = Mathf.Clamp(local.x / spacing.x, 0f, last), gz = Mathf.Clamp(local.z / spacing.z, 0f, last);
+        int ix = Mathf.Min(Mathf.FloorToInt(gx), last - 1), iz = Mathf.Min(Mathf.FloorToInt(gz), last - 1);
+        // Differentiate the live bilinear patch. At the outer boundary use its one-sided derivative.
+        float h00 = data.GetHeight(ix, iz), h10 = data.GetHeight(ix + 1, iz);
+        float h01 = data.GetHeight(ix, iz + 1), h11 = data.GetHeight(ix + 1, iz + 1);
+        float dx = Mathf.Lerp(h10 - h00, h11 - h01, gz - iz) / spacing.x;
+        float dz = Mathf.Lerp(h01 - h00, h11 - h10, gx - ix) / spacing.z;
+        float grade = dx * horizontalDirection.x + dz * horizontalDirection.z;
+        SurfaceSlopeDeg = Mathf.Atan(grade) * Mathf.Rad2Deg;
+        // Acute angle between two lines in the vertical travel section; reversing a
+        // sweep changes the signed grade but not the inclination of the physical face.
+        ContactRakeDeg = Mathf.Atan2(Mathf.Abs(y - x*grade), Mathf.Abs(x + y*grade)) * Mathf.Rad2Deg;
+        var faceInSection = new Vector2(x, y).normalized;
+        HasContactAngles = SolveWedge(Mathf.Clamp(ContactRakeDeg, 1f, 90f), SurfaceSlopeDeg, faceInSection, FrictionDeg, cotBetaPhi);
+        return HasContactAngles;
     }
 
     // A terrain collider can stop the actual lip on the surface before a grain is released.
@@ -218,9 +332,51 @@ public sealed class WorksiteFeeSoil
         }
     }
 
+    float SurfaceCover(Vector3 contact, Vector3 forward, out float localCover, out float probeLength)
+    {
+        var terrain = map.Surface;
+        Vector3 local = contact - terrain.transform.position;
+        Vector3 size = terrain.terrainData.size;
+        float ToEdge(float position, float direction, float extent) =>
+            direction == 0 ? float.PositiveInfinity : ((direction > 0 ? extent : 0f) - position) / direction;
+        probeLength = Mathf.Max(0, Mathf.Min(2f * map.Soil.particleVisualRadius,
+            Mathf.Min(ToEdge(local.x, forward.x, size.x), ToEdge(local.z, forward.z, size.z))));
+        Vector3 ahead = contact + forward * probeLength;
+        localCover = Mathf.Max(0, map.SurfaceY(contact) - contact.y);
+        return Mathf.Max(localCover, map.SurfaceY(ahead) - contact.y);
+    }
+
+    float AdvanceBlockedEdge(Vector3 contact, Vector3 direction, float indentation, float requested, ref Vector3 toe)
+    {
+        Vector3 local = contact - map.Surface.transform.position;
+        Vector3 spacing = map.Surface.terrainData.heightmapScale;
+        var cell = new Vector2Int(Mathf.RoundToInt(local.x / spacing.x), Mathf.RoundToInt(local.z / spacing.z));
+        if (!drivenFaces.TryGetValue(cell, out var face))
+        {
+            face = new DrivenFace { lowestToothY = contact.y, firstDirection = direction,
+                                    toothInBucket = map.Bucket.InverseTransformPoint(contact) };
+            drivenFaces.Add(cell, face);
+        }
+        // A new contact manifold on an eroded face can sit lower even with the bucket held still.
+        float toothY = map.Bucket.TransformPoint(face.toothInBucket).y;
+        if (face.lowestToothY - toothY >= map.Soil.particleVisualRadius)
+        {
+            face.forwardAdvance = face.reverseAdvance = 0;
+            face.lowestToothY = toothY;
+            face.firstDirection = direction;
+        }
+        bool reverse = Vector3.Dot(direction, face.firstDirection) < 0;
+        float prior = reverse ? face.reverseAdvance : face.forwardAdvance;
+        float extra = Mathf.Min(requested, Mathf.Max(0, indentation - prior));
+        float advance = prior + extra;
+        if (reverse) face.reverseAdvance = advance;
+        else face.forwardAdvance = advance;
+        toe += direction * advance;
+        return extra;
+    }
+
     public void ReadContact(Collision collision, BucketRocks bucket)
     {
-        activeSlice = null;
         bool ground = collision.gameObject == map.Soil.gameObject;
         if (!ground && !(collision.rigidbody && collision.rigidbody.TryGetComponent<RockObjectDetector>(out var rock) &&
                          rock.manager == map.Soil)) return;
@@ -250,7 +406,8 @@ public sealed class WorksiteFeeSoil
         if (!ground || map.VirtualGoal) return; // Navigation reports contact on a rigid roadbed.
         terrainImpulse += edgeImpulse;
         // Use sagittal sweep only; vertical bearing load and sliding the teeth sideways cannot excavate.
-        Vector3 crossBlade = (bucket.cuttingFrame ? bucket.cuttingFrame : bucket.transform).right;
+        Transform cuttingFrame = bucket.cuttingFrame ? bucket.cuttingFrame : bucket.transform;
+        Vector3 crossBlade = cuttingFrame.right;
         Vector3 fore = Vector3.Cross(Vector3.up, crossBlade).normalized;
         // The native rigid terrain solver stops the teeth at the face. Measure the
         // soil cover of the next grain-sized slice instead of relying on contact overlap alone.
@@ -266,16 +423,31 @@ public sealed class WorksiteFeeSoil
         if (indentation > 0 && bucket.transform.IsChildOf(map.Bucket))
             DrivenSweep(contactCenter, fore, indentation, ref travel, out forceLimit);
         // Discard solver jitter when a resting bucket bears weight on its teeth.
-        if (Mathf.Abs(travel) < .01f * Time.fixedDeltaTime) return;
-        Vector3 ahead = contactCenter + fore * Mathf.Sign(travel) * (2f * map.Soil.particleVisualRadius);
-        float geometricDepth = Mathf.Max(penetration, map.SurfaceY(ahead) - contactCenter.y);
-        float depth = Mathf.Max(geometricDepth, indentation);
-        if (depth <= 0) return;
+        float minimumTravel = .01f * Time.fixedDeltaTime;
+        if (Mathf.Abs(travel) < minimumTravel)
+        {
+            // A stationary tooth still has a measurable rake. Resolve the sign
+            // of the section from its last cut; no shear work is done at rest.
+            if (!HasContactAngles)
+            {
+                Vector3 section = shearBucket == bucket && Vector3.Dot(lastSweepDirection, fore) < 0 ? -fore : fore;
+                UpdateContactAngles(bucket, contactCenter, section);
+            }
+            return;
+        }
+        Vector3 direction = fore * Mathf.Sign(travel);
+        float surfaceCover = SurfaceCover(contactCenter, direction, out float localCover, out float probeLength);
+        // Indentation is measured at the loaded lip. A rising surface ahead adds cover
+        // above that toe even when the slope is gentler than the failure plane.
+        float unresolvedDepth = Mathf.Max(0, Mathf.Max(indentation, penetration) - localCover);
+        float depth = surfaceCover + unresolvedDepth;
+        if (depth <= 0 || !UpdateContactAngles(bucket, contactCenter, direction)) return;
         RequiredN = HorizontalLimitN(depth);
         AvailableN = Mathf.Max(0, -Mathf.Sign(travel) * Vector3.Dot(terrainImpulse, fore) / Time.fixedDeltaTime);
         float deflection = shearBucket == bucket && shearStep == step - 1 ? Vector3.Dot(elasticTravel, fore) : 0;
         shearBucket = bucket;
         shearStep = step;
+        lastSweepDirection = direction;
         float trial = (deflection + travel) * settings.tangential_stiffness_n_m;
         float limit = Mathf.Min(RequiredN, forceLimit);
         float mobilized = Mathf.Clamp(trial, -limit, limit);
@@ -294,63 +466,26 @@ public sealed class WorksiteFeeSoil
         }
         Yielded = AvailableN >= RequiredN && RequiredN > 0;
         if (!Yielded) return;
-        CutSurfacePoint = contactCenter;
-        Vector3 local = contactCenter - map.Surface.transform.position;
-        Vector3 spacing = map.Surface.terrainData.heightmapScale;
-        activeCell = new Vector2Int(Mathf.RoundToInt(local.x / spacing.x), Mathf.RoundToInt(local.z / spacing.z));
-        if (!failed.TryGetValue(activeCell, out activeSlice))
-            failed.Add(activeCell, activeSlice = new FailedSlice { lowestToothY = contactCenter.y });
-        // A blocked drive gets at most one indentation length of unseen advance at
-        // this face. Another layer becomes accessible only as the real edge follows it down.
-        if (activeSlice.lowestToothY - contactCenter.y >= map.Soil.particleVisualRadius)
+        // A contact on one corner still belongs to the same finite-width physical lip.
+        // Project it to the blade centreline before rasterizing the full width.
+        Vector3 localEdge = cuttingFrame.InverseTransformPoint(contactCenter);
+        localEdge.x = bucket.cuttingZone.center.x;
+        Vector3 bladeCenter = cuttingFrame.TransformPoint(localEdge);
+        Vector3 toe = bladeCenter - Vector3.up * unresolvedDepth;
+        float actualAdvance = actualTravel * Mathf.Sign(travel);
+        if (actualAdvance < minimumTravel) actualAdvance = 0;
+        float sweptLength = actualAdvance;
+        if (float.IsFinite(forceLimit))
+            sweptLength += AdvanceBlockedEdge(bladeCenter, direction, indentation,
+                Mathf.Max(0, Mathf.Abs(travel) - actualAdvance), ref toe);
+        if (sweptLength > 0)
         {
-            activeSlice.inferredTravel = 0;
-            activeSlice.lowestToothY = contactCenter.y;
-        }
-        float extraTravel = Mathf.Clamp(Mathf.Abs(travel) - Mathf.Abs(actualTravel), 0,
-                                        Mathf.Max(0, indentation - activeSlice.inferredTravel));
-        activeSlice.inferredTravel += extraTravel;
-        // A rigid face first releases the finite wedge, then releases new material swept
-        // by the lip. Revisiting the same intact face at the same depth cannot re-credit
-        // its initial wedge. The heightmap is debited only when a whole grain is emitted.
-        // Count a starting wedge only for a resolved face, within the patch actually sampled ahead.
-        // The estimated flat-ground indentation contributes only as the edge travels.
-        float wedgeLength = Mathf.Min(geometricDepth * wedgeLengthPerDepth, 2f * map.Soil.particleVisualRadius);
-        float wedge = .5f * settings.blade_width_m * geometricDepth * wedgeLength;
-        activeSlice.volume += Math.Max(0, wedge - activeSlice.largestWedge) +
-                              settings.blade_width_m * depth * (Mathf.Abs(actualTravel) + extraTravel);
-        activeSlice.largestWedge = Mathf.Max(activeSlice.largestWedge, wedge);
-    }
-
-    public bool CanEmit
-    {
-        get
-        {
-            if (!Yielded || activeSlice == null) return false;
-            double total = activeSlice.volume;
-            foreach (var offset in neighbours)
-            {
-                if (total >= map.Soil.TrainingParticleVolume) break;
-                if (failed.TryGetValue(activeCell + offset, out var adjacent)) total += adjacent.volume;
-            }
-            return total >= map.Soil.TrainingParticleVolume;
-        }
-    }
-
-    public void Emitted()
-    {
-        double remaining = map.Soil.TrainingParticleVolume;
-        void Debit(FailedSlice slice)
-        {
-            double amount = Math.Min(remaining, slice.volume);
-            slice.volume -= amount;
-            remaining -= amount;
-        }
-        Debit(activeSlice);
-        foreach (var offset in neighbours)
-        {
-            if (remaining <= 0) break;
-            if (failed.TryGetValue(activeCell + offset, out var adjacent)) Debit(adjacent);
+            float horizontalWidth = settings.blade_width_m * Vector3.Cross(Vector3.up, crossBlade).magnitude;
+            // At a shallow, nearly frictionless face the fitted beta may approach zero.
+            // Limit indentation-dominated release to the soil actually probed ahead of the lip.
+            float maxReach = unresolvedDepth > Mathf.Max(localCover, penetration)
+                ? Mathf.Max(0, probeLength - Vector3.Dot(toe - bladeCenter, direction)) : float.PositiveInfinity;
+            map.Soil.ExcavateFeeWedge(bucket, toe, direction, depth, horizontalWidth, FailureAngleDeg, sweptLength, maxReach);
         }
     }
 

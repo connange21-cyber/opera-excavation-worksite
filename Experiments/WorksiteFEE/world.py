@@ -8,6 +8,7 @@ from Experiments.IsaacPivot.physics import IsaacPivotWorld
 from Experiments.IsaacPivot.grain_world import add_grains
 from .fee_model import load_settings, sample_soil
 from .rig import SoilBladeContact, apply_blade_force, read_instruments, setup_instruments, state_tail
+from .grain_support import height_and_gradient
 
 
 class FeeWorld(IsaacPivotWorld):
@@ -96,14 +97,14 @@ class FeeWorld(IsaacPivotWorld):
                         w, x, y, z = self.snap["bucket_quat"].unbind(1)
                         side = torch.stack((2*(x*y-w*z), 1-2*(x*x+z*z), 2*(y*z+w*x)), 1)
                         teeth = tip[:, None] + side[:, None] * self.tooth_offsets[:, None]
-                        surface = self.task.soil.surface_height(teeth)
-                        depth = (surface - teeth[:, :, 2]).clamp_min(0)
                     else:
-                        surface = self.task.soil.surface_height(tip)
-                        depth = (surface - tip[:, 2]).clamp_min(0)
+                        teeth = tip
+                    surface, gradient = height_and_gradient(self.task.soil.height, teeth)
+                    depth = (surface - teeth[..., 2]).clamp_min(0)
                     # SoilTask consumes this gate for exactly the swept edge that just moved.
                     self.yielded = self.fee_contact.evaluate(
-                        depth, valid, surface=surface, instruments=reading, prior_targets=prior_targets)
+                        depth, valid, surface=surface, surface_gradient=gradient,
+                        instruments=reading, prior_targets=prior_targets)
                 self.peak_torque_nm = torch.maximum(self.peak_torque_nm, torch.where(
                     valid[:, None], reading["joint_torque_nm"].abs(), 0.))
                 self.peak_blade_n = torch.maximum(self.peak_blade_n, torch.where(

@@ -23,6 +23,180 @@ public static class WorksiteFeeChecks
             throw new Exception("Unexpected change to the worksite heightmap.");
     }
 
+    // Hold depth and material constant. Pose an actual blade on a Unity Terrain patch,
+    // then rotate only the blade or only the surface. References use c=2 kPa, φ=25°.
+    static void VerifyContactRake(ExcavationWorksite site)
+    {
+        var map = site.Map;
+        var settings = JsonUtility.FromJson<WorksiteFeeSoil.Settings>(Resources.Load<TextAsset>("WorksiteFEE/settings").text);
+        settings.blade_width_m = .70f;
+        settings.density_kg_m3 = 1600f;
+        settings.gravity_m_s2 = 9.81f;
+        settings.surcharge_pa = 0f;
+        var seeded = new WorksiteFeeSoil(map, 42, 0, JsonUtility.ToJson(settings),
+            new WorksiteFeeSoil.ManualMaterial { custom = true, frictionDeg = 25f });
+        if (Math.Abs(seeded.InterfaceFrictionRad - .2245586395263672) > 1e-7 ||
+            Math.Abs(seeded.FailureAngleDeg - (90 - .5 * (65 + 25 + seeded.InterfaceFrictionRad * Mathf.Rad2Deg))) > .001)
+            throw new Exception("Incorrect seeded interface friction or Eq. 6-11 failure angle.");
+        // Historical snapshots contain neither angle setting; replay their old solver and δ.
+        var archived = System.Text.Json.Nodes.JsonNode.Parse(JsonUtility.ToJson(settings)).AsObject();
+        archived.Remove("failure_angle_model");
+        archived.Remove("interface_friction_rad_range");
+        var legacy = new WorksiteFeeSoil(map, 42, 0, archived.ToJsonString(),
+            new WorksiteFeeSoil.ManualMaterial { custom = true, frictionDeg = 25f });
+        if (Math.Abs(legacy.InterfaceFrictionRad * 180 / Math.PI - 12) > 1e-6 ||
+            Math.Abs(legacy.FailureAngleDeg - 34) > .001)
+            throw new Exception("Archived material did not reproduce its fixed friction and minimum-Nγ failure angle.");
+        settings.interface_friction_rad_range = new[] { 12f * Mathf.Deg2Rad, 12f * Mathf.Deg2Rad };
+        settings.interface_friction_deg = 12f;
+        var soil = new WorksiteFeeSoil(map, 42, 0, JsonUtility.ToJson(settings), new WorksiteFeeSoil.ManualMaterial {
+            custom = true, cohesionKpa = 2f, frictionDeg = 25f
+        });
+        var update = typeof(WorksiteFeeSoil).GetMethod("UpdateContactAngles",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            ?? throw new MissingMethodException(nameof(WorksiteFeeSoil), "UpdateContactAngles");
+        var data = map.Surface.terrainData;
+        var scale = data.heightmapScale;
+        float[,] saved = data.GetHeights(92, 92, 17, 17);
+        var heights = new float[17,17];
+        var tip = map.Surface.transform.position + new Vector3(100 * scale.x, .5f * scale.y, 100 * scale.z);
+        var plate = new GameObject("FEE rake reference plate");
+        plate.SetActive(false);
+        var blade = plate.AddComponent<BucketRocks>();
+        blade.cuttingFrame = plate.transform;
+        try
+        {
+            Test(35, 0, 35, 54, 1.3072054, 1.3847151, 703.7241);
+            Test(55, 0, 55, 44, 1.1663653, 1.8781625, 955.9342);
+            Test(75, 0, 75, 34, 1.3416480, 2.8983605, 1399.2589);
+            Test(55, 20, 75, 34, 1.3416480, 2.8983605, 1289.7922);
+            Test(55, -20, 35, 54, 1.3072054, 1.3847151, 885.7294);
+            Test(55, 20, 75, 34, 1.3416480, 2.8983605, 955.6019, reverse: true);
+            // On this uphill face Eq. 6-11 points behind the tooth in world space.
+            Test(90, 62.25f, 27.75f, 0, 0, 0, 0);
+            Test(90, -62.25f, 27.75f, 57.625f, 1.4881838, 1.2706122, 987.7435);
+        }
+        finally
+        {
+            data.SetHeights(92, 92, saved);
+            UnityEngine.Object.Destroy(plate);
+        }
+
+        void Test(float face, float slope, float alpha, float beta, double ng, double nc, double force, bool reverse = false)
+        {
+            for (int z = 0; z < 17; ++z)
+            for (int x = 0; x < 17; ++x)
+                heights[z,x] = .5f + (z-8) * scale.z * Mathf.Tan(slope * Mathf.Deg2Rad) / scale.y;
+            data.SetHeights(92, 92, heights);
+            Vector3 faceAxis = Vector3.back * Mathf.Cos(face * Mathf.Deg2Rad) + Vector3.up * Mathf.Sin(face * Mathf.Deg2Rad);
+            plate.transform.SetPositionAndRotation(tip, Quaternion.FromToRotation(Vector3.up, faceAxis));
+            var direction = reverse ? Vector3.back : Vector3.forward;
+            bool valid = (bool)update.Invoke(soil, new object[] {blade, tip, direction});
+            float expectedSlope = reverse ? -slope : slope;
+            if (beta == 0)
+            {
+                if (valid || soil.HasContactAngles) throw new Exception("A backward failure ray was accepted.");
+                return;
+            }
+            // The terrain stores quantized heights; the reference plane angles are exact.
+            float limit = soil.HorizontalLimitN(.2f);
+            Debug.Log($"FEE_CONTACT_RAKE reverse={reverse} face_deg={face:F1} slope_deg={soil.SurfaceSlopeDeg:F3} alpha_deg={soil.ContactRakeDeg:F3} beta_deg={soil.FailureAngleDeg:F1} Ng={soil.GravityFactor:F6} Nc={soil.CohesionFactor:F6} Nq={soil.SurchargeFactor:F6} horizontal_n={limit:F3}");
+            if (!valid || !soil.HasContactAngles || Mathf.Abs(soil.ContactRakeDeg-alpha) > .06f ||
+                Mathf.Abs(soil.SurfaceSlopeDeg-expectedSlope) > .06f || Mathf.Abs(soil.FailureAngleDeg-beta) > .04f ||
+                Math.Abs(soil.GravityFactor-ng) > .002 || Math.Abs(soil.CohesionFactor-nc) > .003 ||
+                Math.Abs(soil.SurchargeFactor-2*ng) > .004 || Math.Abs(limit-force) > 2)
+                throw new Exception($"Unexpected contact-angle coefficients/force at face {face}°, slope {slope}°.");
+        }
+    }
+
+    static void VerifyWedgeGeometry(ExcavationWorksite site)
+    {
+        var map = site.Map;
+        var soil = map.Soil;
+        var data = map.Surface.terrainData;
+        var spacing = data.heightmapScale;
+        var material = new WorksiteFeeSoil.ManualMaterial { custom = true };
+        site.SetFeeEnabled(true);
+        site.BeginStage(42, "scoop", 2, manual: true, manualMaterial: material);
+        var settings = JsonUtility.FromJson<WorksiteFeeSoil.Settings>(Resources.Load<TextAsset>("WorksiteFEE/settings").text);
+        settings.rake_deg = 90;
+        settings.interface_friction_deg = 0;
+        settings.interface_friction_rad_range = new float[] { 0, 0 };
+        var rankine = new WorksiteFeeSoil(map, 42, 0, JsonUtility.ToJson(settings), material);
+        if (rankine.FailureAngleDeg != 45f) throw new Exception("Incorrect frictionless Rankine failure angle.");
+
+        var excavate = typeof(SoilParticleSettings).GetMethod("ExcavateFeeWedge",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        var bucket = map.Bucket.GetComponentInChildren<BucketRocks>();
+        const int cx = 176, cz = 184;
+        var center = soil.transform.position + new Vector3(cx * spacing.x, .5f * spacing.y, cz * spacing.z);
+        var cut = new Bounds(center + Vector3.left, Vector3.one * 2f); // A covers the left half of the blade.
+        var fill = new Bounds(center + 3f * Vector3.right, new Vector3(2f, 3f, 2f));
+        var flat = new float[data.heightmapResolution, data.heightmapResolution];
+        for (int z = 0; z < flat.GetLength(0); z++)
+        for (int x = 0; x < flat.GetLength(1); x++) flat[z,x] = .5f;
+        const float depth = .5f, width = .75f;
+        foreach (int sign in new[] { 1, -1 })
+        {
+            soil.ResetTrainingEpisode(cut, fill, flat);
+            var before = Heights(data);
+            var toe = center + Vector3.up * ((before[cz,cx] - .5f) * spacing.y - depth);
+            var args = new object[] { bucket, toe, sign * Vector3.forward, depth, width, rankine.FailureAngleDeg, 0f, float.PositiveInfinity };
+            double removed = (double)excavate.Invoke(soil, args);
+            var after = Heights(data);
+            float Drop(int x, int z) => (before[z,x] - after[z,x]) * spacing.y;
+            double integrated = 0;
+            for (int z = 0; z < flat.GetLength(0); z++)
+            for (int x = 0; x < flat.GetLength(1); x++) integrated += Drop(x,z) * (double)spacing.x * spacing.z;
+            // The old 3x3 patch ends one sample beyond the tooth. Check the next two samples.
+            float farDrop = Drop(cx, cz + sign * 2);
+            if (Math.Abs(farDrop - (depth - 2f * spacing.z)) > .001 ||
+                Math.Abs(Drop(cx, cz + sign * 3) - (depth - 3f * spacing.z)) > .001 ||
+                Drop(cx, cz - sign * 2) != 0 || Drop(cx + 4, cz + sign * 2) != 0)
+                throw new Exception($"Wedge {sign}: incorrect slope, back or flank.");
+            var grains = UnityEngine.Object.FindObjectsByType<RockObjectDetector>().Where(g => g.manager == soil).ToArray();
+            double grainVolume = grains.Sum(g => g.VolumeM3);
+            double observedMass = grains.Sum(g => (double)g.GetComponent<Rigidbody>().mass);
+            if (Math.Abs(removed - .5 * width * depth * depth) > .00015 ||
+                Math.Abs(integrated - removed) > 1e-6 || Math.Abs(soil.TrainingEmittedM3 - removed) > 1e-6 ||
+                Math.Abs(grainVolume - removed) > 1e-6 || Math.Abs(observedMass - removed * site.Fee.DensityKgM3) > .001 ||
+                Math.Abs(soil.TrainingInsideCutM3 - .5 * removed) > 1e-5 ||
+                Math.Abs(soil.TrainingOutsideCutM3 - .5 * removed) > 1e-5 || Math.Abs(soil.TerrainCutVolume - .5 * removed) > 1e-5)
+                throw new Exception($"Wedge {sign}: material balance failed. heightmap={integrated}, grains={grainVolume}, A={soil.TrainingInsideCutM3}.");
+            if ((double)excavate.Invoke(soil, args) != 0 || soil.TrainingDugCount != grains.Length)
+                throw new Exception("Revisiting the same failed wedge emitted soil twice.");
+            foreach (var grain in grains)
+            {
+                grain.transform.position = fill.center;
+                soil.OnRockTerrainCollision(grain.gameObject);
+            }
+            double fillTolerance = 9 * spacing.x * spacing.z * spacing.y / 32766 * grains.Length;
+            if (grains.Any(g => g && g.gameObject.activeSelf) || Math.Abs(soil.TerrainFillVolume - grainVolume) > fillTolerance)
+                throw new Exception($"Fractional grains returned {soil.TerrainFillVolume:F6} m³ to B, expected {grainVolume:F6} m³.");
+            Debug.Log($"FEE_WEDGE_GEOMETRY dir={sign} ahead_m={2 * spacing.z:F3} drop_m={farDrop:F3} reach_sample_m={3 * spacing.z:F3} " +
+                      $"heightmap_l={1000 * integrated:F3} grains_l={1000 * grainVolume:F3} grains_kg={observedMass:F3} A_l={1000 * soil.TrainingInsideCutM3:F3} B_l={1000 * soil.TerrainFillVolume:F3}");
+        }
+
+        // The 6.12 mm front footprint fits between two of the 15.625 mm subcolumn centers.
+        // Its prism volume should be recovered at all offsets, and only on the first pass.
+        const float narrowDepth = .07f, steepBeta = 85f;
+        double narrowVolume = .5 * width * narrowDepth * narrowDepth / Math.Tan(steepBeta * Math.PI / 180);
+        double quantization = 7 * spacing.x * spacing.z * spacing.y / 32766;
+        foreach (int sign in new[] { 1, -1 })
+        foreach (float offset in new[] { 0f, .005f, .012f })
+        {
+            soil.ResetTrainingEpisode(cut, fill, flat);
+            float surface = soil.transform.position.y + data.GetHeight(cx, cz);
+            var toe = new Vector3(center.x, surface - narrowDepth, center.z + offset);
+            var args = new object[] { bucket, toe, sign * Vector3.forward, narrowDepth, width, steepBeta, 0f, float.PositiveInfinity };
+            double first = (double)excavate.Invoke(soil, args);
+            double second = (double)excavate.Invoke(soil, args);
+            Debug.Log($"FEE_NARROW_WEDGE dir={sign} offset_m={offset:F3} first_l={1000*first:F4} second_l={1000*second:F4}");
+            if (Math.Abs(first - narrowVolume) > quantization || second != 0 || Math.Abs(soil.TrainingEmittedM3 - first) > 1e-6)
+                throw new Exception("A narrow FEE wedge lost volume or emitted twice as the tooth moved within a subcolumn.");
+        }
+    }
+
     public static void Run()
     {
         if (!Application.isBatchMode) throw new InvalidOperationException("Run the FEE check in a private batch editor.");
@@ -168,7 +342,7 @@ public static class WorksiteFeeChecks
         const int mound = 0, flat = 1, scrape = 2;
         int trial = -1, afterStop = -1;
         float start = 0, peak = 0, heldPeak = 0;
-        bool released = false, stopped = false, passed = true;
+        bool released = false, stopped = false, passed = true, heldAngles = false;
         GameObject sled = null;
         float[,] before = null;
         double deadline = EditorApplication.timeSinceStartup + 90;
@@ -209,7 +383,7 @@ public static class WorksiteFeeChecks
             {
                 if (EditorApplication.timeSinceStartup > deadline) throw new TimeoutException("Ground cut check timeout.");
                 if (!site || !site.Map || !site.Rig) return;
-                if (trial < 0) { Time.timeScale = 5; trial = mound; BeginCut(); return; }
+                if (trial < 0) { VerifyContactRake(site); VerifyWedgeGeometry(site); Time.timeScale = 5; trial = mound; BeginCut(); return; }
                 var soil = site.Map.Soil;
                 peak = Mathf.Max(peak, site.Fee.MeasuredForce.magnitude);
                 float t = Time.fixedTime - start;
@@ -220,9 +394,11 @@ public static class WorksiteFeeChecks
                 if (trial == scrape && !released)
                 {
                     heldPeak = Mathf.Max(heldPeak, site.Fee.MeasuredForce.magnitude);
+                    heldAngles |= site.Fee.HasContactAngles && Mathf.Abs(site.Fee.ContactRakeDeg - 75f) < .2f &&
+                        Mathf.Abs(site.Fee.SurfaceSlopeDeg) < .2f && site.Fee.AddedShearN == 0f;
                     if (t < 2) return;
-                    passed &= heldPeak > 100f && soil.TrainingDugCount == 0;
-                    Debug.Log($"FEE_FLAT_HOLD seed=1 grains={soil.TrainingDugCount} peak_edge_n={heldPeak:F0}");
+                    passed &= heldPeak > 100f && heldAngles && soil.TrainingDugCount == 0;
+                    Debug.Log($"FEE_FLAT_HOLD seed=1 stationary_angles={heldAngles} grains={soil.TrainingDugCount} peak_edge_n={heldPeak:F0}");
                     sled.GetComponent<Rigidbody>().constraints = RigidbodyConstraints.FreezePositionX | RigidbodyConstraints.FreezeRotation;
                     sled.GetComponent<ConstantForce>().force = new Vector3(0,-4000f,8000f);
                     released = true;
@@ -337,8 +513,10 @@ public static class WorksiteFeeChecks
             {
                 Vector3 p = map.Surface.transform.position + new Vector3(x * td.heightmapScale.x, 0, z * td.heightmapScale.z);
                 float d = new Vector2(p.x - center.x, p.z - center.z).magnitude;
+                // Test material strength on a ~31° bank where the vertical sled's failure ray
+                // points forward for both soils. VerifyContactRake tests the rejected ~62° bank.
                 float height = fixture ? (Mathf.Abs(p.x-center.x) < 1.2f && p.z-center.z < 1.5f ?
-                    .38f * Mathf.Clamp01((p.z - center.z) / .20f) : 0f) : .8f * Mathf.Max(0, 1 - d/1.35f);
+                    .38f * Mathf.Clamp01((p.z - center.z) / .64f) : 0f) : .8f * Mathf.Max(0, 1 - d/1.35f);
                 h[z,x] = .5f + height / td.size.y;
             }
             map.Soil.ResetTrainingEpisode(map.DigZone, map.FillZone, h);
@@ -502,7 +680,7 @@ public static class WorksiteFeeChecks
                 if (elapsed < (phase == 4 ? 15f : 5f)) return;
                 int grains = site.Map.Soil.TrainingDugCount;
                 double removed = site.Map.Soil.TrainingInsideCutM3 + site.Map.Soil.TrainingOutsideCutM3;
-                if (Math.Abs(removed - grains * site.Map.Soil.TrainingParticleVolume) > .0001 * Math.Max(1, grains))
+                if (Math.Abs(removed - site.Map.Soil.TrainingEmittedM3) > .000001)
                     throw new Exception("Removed terrain volume and emitted grain volume disagree.");
                 Debug.Log($"FEE_CUT phase={phase} profile={soil.ProfileName} c_pa={soil.CohesionPa:F2} phi_deg={soil.FrictionDeg:F3} max_required_n={peakLimit:F2} max_opposing_n={peakOpposing:F2} yielded={yielded} grains={grains} terrain_removed_l={removed*1000:F2}");
                 if (phase == 4)

@@ -4,8 +4,11 @@ import math
 
 import torch
 
+from Experiments.IsaacPivot.asset_model import TOOTH_TILT_DEG
+from Experiments.IsaacPivot.granular_bucket import rotate_bucket_vectors
 from Experiments.IsaacPivot.observations import _to_local
 from .bucket_load import BucketGroundSensor, BucketLoadPanel
+from .fee_model import contact_angles, cutting_force_batch_n, solve_wedge_batch, wedge_directions
 
 
 def setup_instruments(world):
@@ -77,19 +80,34 @@ class SoilBladeContact:
         self.cohesion = torch.zeros_like(self.trial_n)
         self.friction = torch.zeros_like(self.trial_n)
         self.density = torch.zeros_like(self.trial_n)
+        self.interface_friction_rad = torch.full_like(self.trial_n, math.radians(settings["interface_friction_deg"]))
+        tilt = math.radians(TOOTH_TILT_DEG)
+        self.face_local = self.prev.new_tensor([-math.cos(tilt), 0., math.sin(tilt)]).expand_as(self.prev)
+        self.directions = (None if settings.get("failure_angle_model") == "vt_6_11"
+                           else wedge_directions(self.friction))
         self.factors = tuple(torch.zeros_like(self.trial_n) for _ in range(3))
+        self.depth_m = torch.zeros_like(self.trial_n)
+        self.rake_deg = torch.zeros_like(self.trial_n)
+        self.surface_slope_deg = torch.zeros_like(self.trial_n)
+        self.failure_angle_deg = torch.zeros_like(self.trial_n)
+        self.wedge_valid = torch.zeros_like(self.engaged)
 
     def reset(self, ids, materials):
-        from .fee_model import wedge_factors_batch
-
         ids = torch.as_tensor(ids, device=self.world.device, dtype=torch.long).flatten()
         if ids.numel() != len(materials):
             raise ValueError("Supply exactly one soil per reset lane.")
         for field, attr in ((self.cohesion, "cohesion_pa"), (self.friction, "friction_deg"),
                             (self.density, "density_kg_m3")):
             field[ids] = field.new_tensor([getattr(m, attr) for m in materials])
-        for field, values in zip(self.factors, wedge_factors_batch(self.settings, self.friction[ids])):
-            field[ids] = values
+        fixed_delta = math.radians(self.settings["interface_friction_deg"])
+        self.interface_friction_rad[ids] = self.interface_friction_rad.new_tensor([
+            fixed_delta if m.interface_friction_rad is None else m.interface_friction_rad for m in materials
+        ])
+        if self.directions is not None:
+            self.directions[1][ids] = wedge_directions(self.friction[ids])[1]
+        for field in (*self.factors, self.depth_m, self.rake_deg, self.surface_slope_deg,
+                      self.failure_angle_deg, self.wedge_valid):
+            field[ids] = 0
         self.engaged[ids] = False
         self.prev[ids] = self.world.snap["tip_position"][ids]
         self.elastic[ids] = 0
@@ -100,8 +118,8 @@ class SoilBladeContact:
         self.actual_sweep[ids] = 0
         self.unresolved_sweep[ids] = 0
 
-    def before_step(self, depth_m, active=None):
-        yielded = self.evaluate(depth_m, active)
+    def before_step(self, depth_m, active=None, *, surface_gradient=None):
+        yielded = self.evaluate(depth_m, active, surface_gradient=surface_gradient)
         apply_blade_force(self.world, self.force_w)
         return yielded
 
@@ -130,10 +148,8 @@ class SoilBladeContact:
         return (torch.where(chosen, sweep.gather(1, index)[:, 0], actual),
                 torch.where(chosen, limit.gather(1, index)[:, 0], torch.inf))
 
-    def evaluate(self, depth_m, active=None, *, surface=None, instruments=None, prior_targets=None):
+    def evaluate(self, depth_m, active=None, *, surface=None, surface_gradient=None, instruments=None, prior_targets=None):
         """Test the just-measured tip displacement; cache its mobilized force for the next integration."""
-        from .fee_model import cutting_force_batch_n, reaction_components
-
         s = self.settings
         pos = self.world.snap["tip_position"]
         dx = pos - self.prev
@@ -146,6 +162,7 @@ class SoilBladeContact:
             indent = self.floor_indent[:, None] if depth_m.ndim == 2 else self.floor_indent
             floor_depth = torch.where(indent > 0, (surface + indent).clamp_min(0.), 0.)
             depth_m = torch.maximum(depth_m, floor_depth)
+        depth_m = torch.where(torch.isfinite(depth_m), depth_m.clamp_min(0), 0.)
         d = depth_m.mean(1) if depth_m.ndim == 2 else depth_m
         contact = d > 0
         if active is not None:
@@ -155,7 +172,8 @@ class SoilBladeContact:
         q = self.world.robot.data.body_link_quat_w[:, self.world.fee_teeth]
         w, x, y, z = q.unbind(1)
         fore = torch.stack((1 - 2*(x*x + z*z), 2*(w*z - x*y)), dim=1)
-        fore = torch.nn.functional.normalize(fore, dim=1)
+        fore_length = fore.norm(dim=1, keepdim=True)
+        fore = torch.where(fore_length > 1e-6, fore / fore_length.clamp_min(1e-6), 0.)
         sweeping = contact & self.engaged
         signed_step = (dx[:, :2] * fore).sum(1)
         if corrected:
@@ -166,13 +184,35 @@ class SoilBladeContact:
         deflection = torch.where(sweeping, old_deflection + signed_step, 0.)
         stiffness = s["tangential_stiffness_n_m"]
         trial = deflection * stiffness
-        model_depth = (torch.where(contact[:, None], depth_m, 0.) if depth_m.ndim == 2 else d)
-        resultant = cutting_force_batch_n(s, model_depth, self.cohesion, self.friction, self.density, factors=self.factors)
-        horizontal, upward = reaction_components(s)
-        self.threshold_n = resultant * horizontal
+        self.depth_m = torch.where(contact[:, None], depth_m, 0.) if depth_m.ndim == 2 else d
+        # A stationary blade holding mobilized shear retains the loaded direction.
+        travel = torch.where(signed_step.abs() > 1e-6, signed_step, old_deflection)
+        direction_xy = torch.where((travel < 0)[:, None], -fore, fore)
+        if surface_gradient is None:
+            # Analytical rigs may have a level reference. Worksite supplies its current terrain here.
+            surface_gradient = self.depth_m.new_zeros((*self.depth_m.shape, 2))
+        face_w = rotate_bucket_vectors(self.face_local, q)
+        self.rake_deg, self.surface_slope_deg, section, horizontal, upward = contact_angles(
+            face_w, direction_xy, surface_gradient, include_reaction=True,
+            interface_friction_rad=self.interface_friction_rad)
+        ng, nc, nq, self.failure_angle_deg, admissible = solve_wedge_batch(
+            s, self.rake_deg, self.friction, surface_slope_deg=self.surface_slope_deg,
+            directions=self.directions, interface_friction_rad=self.interface_friction_rad)
+        self.factors = (ng, nc, nq)
+        self.wedge_valid = section & admissible & (horizontal > 1e-6)
+        resultant = cutting_force_batch_n(s, self.depth_m, self.cohesion, self.friction,
+                                          self.density, factors=self.factors, per_strip=True)
+        horizontal_limit = torch.where(self.wedge_valid, resultant * horizontal, 0.)
+        vertical_limit = torch.where(self.wedge_valid, resultant * upward, 0.)
+        unsupported = (self.depth_m > 0) & ~self.wedge_valid
+        if self.depth_m.ndim == 2:
+            horizontal_limit = horizontal_limit.sum(dim=1)
+            vertical_limit = vertical_limit.sum(dim=1)
+            unsupported = unsupported.any(dim=1)
+        self.threshold_n = torch.where(unsupported, 0., horizontal_limit)
         self.trial_n = trial.abs()
         # Only the plastic (moving) branch releases soil. A held blade may transmit static shear.
-        yielding = (sweeping & (self.trial_n > self.threshold_n) & (signed_step*trial > 0)
+        yielding = (sweeping & ~unsupported & (self.trial_n > self.threshold_n) & (signed_step*trial > 0)
                     & (signed_step.abs() > 1e-6))
         mobilized = trial.clamp(min=-self.threshold_n, max=self.threshold_n)
         if corrected:
@@ -191,7 +231,7 @@ class SoilBladeContact:
             opposing = (-(native*fore).sum(1) * mobilized.sign()).clamp_min(0.)
             applied = torch.where(on_floor, mobilized.sign()*(mobilized.abs()-opposing).clamp_min(0.), mobilized)
         self.force_w[:, :2] = -fore * applied[:, None]
-        vertical = normal + mobilized.abs() * (upward/horizontal)
+        vertical = normal + mobilized.abs() * (vertical_limit / self.threshold_n.clamp_min(1e-8))
         if corrected:
             vertical = torch.where(on_floor, 0., vertical)
         self.force_w[:, 2] = torch.where(contact, vertical, 0.)

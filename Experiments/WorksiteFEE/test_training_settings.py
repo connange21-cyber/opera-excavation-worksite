@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -22,10 +23,16 @@ class TrainingSoilSettingsTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             old = dict(load_settings(), density_kg_m3=1550.)
+            old.pop("failure_angle_model")
+            old.pop("interface_friction_rad_range")
             (root / "fee-settings.json").write_text(json.dumps(old), encoding="utf-8")
             policy = save_unity(root / "checkpoints/episode-12/policy.bin", WorksitePolicy("scoop", fee=True), 12)
-            self.assertEqual(self.resolved(["--preview", str(policy)]), old)
+            preview = self.resolved(["--preview", str(policy)])
+            self.assertEqual(preview, old)
+            self.assertEqual(sample_soil(preview, 42).interface_friction_rad, math.radians(12))
             resumed = self.resolved(["--resume", str(policy)])
+            self.assertEqual(resumed["failure_angle_model"], "vt_6_11")
+            self.assertEqual(resumed["interface_friction_rad_range"], [.2, .4])
             self.assertEqual(resumed["profiles"], fresh["profiles"])
             self.assertEqual(resumed["mound_height_m"], fresh["mound_height_m"])
             self.assertEqual(resumed["density_kg_m3"], 1550.)
@@ -42,4 +49,8 @@ class TrainingSoilSettingsTest(unittest.TestCase):
             for bounds in ([-1, 1], [2, 1], [0, float("inf")], [False, 1], [1], "1,2"):
                 path.write_text(json.dumps({"mound_height_m": bounds}), encoding="utf-8")
                 with self.subTest(bounds=bounds), self.assertRaisesRegex(ValueError, "mound_height_m"):
+                    load_settings(path)
+            for bounds in ([.4, .2], [0., math.pi/2], [0., math.nan], [-.2, .4], [True, .4], [.2]):
+                path.write_text(json.dumps({"interface_friction_rad_range": bounds}), encoding="utf-8")
+                with self.subTest(bounds=bounds), self.assertRaisesRegex(ValueError, "interface_friction_rad_range"):
                     load_settings(path)

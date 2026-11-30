@@ -142,7 +142,8 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         var site = FindFirstObjectByType<ExcavationWorksite>();
         if (!site || !site.Map) throw new InvalidOperationException("ExcavationWorksite must be initialized.");
         bool combined = settings.stage == "combined";
-        if (settings.fee && !preview) throw new InvalidOperationException("FEE training runs in Isaac. Use Unity's FEE preview to replay its checkpoints.");
+        if (settings.fee && !preview && (settings.stage != "scoop" || settings.phase != 5))
+            throw new InvalidOperationException("Unity FEE fine-tuning supports scoop phase 5 (4A-5).");
         site.SetFeeEnabled(settings.fee, settings.materialEpisode, combined ? settings.move : settings.policy);
         if (observations.Length != site.ActiveObservationCount)
             observations = new float[site.ActiveObservationCount];

@@ -352,8 +352,16 @@ public sealed class ExcavationWorksite : MonoBehaviour
         }
         if (Map.Soil.Fee is WorksiteFeeSoil f)
         {
-            GUILayout.Label($"FEE {f.ProfileName}   c {f.CohesionPa / 1000f:F2} kPa   φ {f.FrictionDeg:F1}°");
+            GUILayout.Label($"FEE {f.ProfileName}   c {f.CohesionPa / 1000f:F2} kPa   φ {f.FrictionDeg:F1}°   δ {f.InterfaceFrictionRad:F3} rad");
             GUILayout.Label($"날 접촉 실측 {f.MeasuredForce.magnitude:F0} N   추가 전단 모델 {f.AddedShearN:F0} N");
+            if (!Map.VirtualGoal)
+            {
+                GUILayout.Label(f.HasContactAngles
+                    ? $"날–지표 각도 α {f.ContactRakeDeg:F1}°   진행 방향 지표 경사 {f.SurfaceSlopeDeg:+0.0;-0.0;0.0}°"
+                    : "날–지표 각도 α —   진행 방향 지표 경사 —");
+                if (f.HasContactAngles)
+                    GUILayout.Label($"Nγ {f.GravityFactor:F2}    Nc {f.CohesionFactor:F2}    Nq {f.SurchargeFactor:F2}    β {f.FailureAngleDeg:F1}°");
+            }
             GUILayout.Label($"절삭 방향 가용 {f.AvailableN:F0} N   파괴 필요 {f.RequiredN:F0} N");
             var j = Map.Joints;
             GUILayout.Label($"관절 토크 (kN·m)    붐 {j[0].driveForce[0] / 1000f:F1}    암 {j[1].driveForce[0] / 1000f:F1}    " +

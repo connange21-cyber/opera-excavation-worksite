@@ -295,7 +295,7 @@ def train(world, args, *, mastery=None):
                 "pivot_supported_turn_deg",
                 "elapsed_s",
                 "updates",
-            ) + extra_columns + (("material_seed", "material_episode", "soil_profile", "cohesion_pa", "phi_deg",
+            ) + extra_columns + (("material_seed", "material_episode", "soil_profile", "cohesion_pa", "phi_deg", "delta_rad",
                                   "peak_abs_boom_nm", "peak_abs_arm_nm", "peak_abs_bucket_nm", "peak_abs_swing_nm",
                                   "peak_blade_force_n", "yield_ticks", "grains_released") if fee else ()) + mound_columns
         )
@@ -356,7 +356,7 @@ def train(world, args, *, mastery=None):
                     if fee:
                         material = world.materials[lane]
                         extra.extend((args.seed, world.material_episodes[lane], material.profile,
-                                      material.cohesion_pa, material.friction_deg))
+                                      material.cohesion_pa, material.friction_deg, material.interface_friction_rad))
                         loads = loads_by_lane[lane]
                         extra.extend((*loads[:5], int(loads[5]), int(loads[6]), *loads[7:]))
                     writer.writerow((completed, reward_sum, int(success), reason, initial, error,

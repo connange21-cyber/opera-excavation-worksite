@@ -42,12 +42,14 @@ class BucketLoadPanel:
     def __init__(self):
         import omni.ui as ui
 
-        self.window = ui.Window("FEE bucket load", width=360, height=110)
+        self.window = ui.Window("FEE bucket load", width=420, height=155)
         with self.window.frame:
             with ui.VStack(spacing=3):
                 self.ground = ui.Label("Bucket / rigid ground (up): -- N")
                 self.soil = ui.Label("Blade / soil model (up): -- N")
                 self.boom = ui.Label("Boom target / actual: -- deg")
+                self.wedge = ui.Label("Blade / surface: --")
+                self.material = ui.Label("Soil / blade friction: --")
         self.next_update = 0.
 
     def update(self, world, readings):
@@ -62,3 +64,16 @@ class BucketLoadPanel:
         self.ground.text = f"Bucket / rigid ground (up): {native:,.0f} N"
         self.soil.text = f"Blade / soil model (up): {modeled:,.0f} N"
         self.boom.text = f"Boom target / actual: {target:.2f} / {actual:.2f} deg"
+        contact = getattr(world, "fee_contact", None)
+        if contact is None:
+            return
+        # In preview show the deepest engaged strip on the first excavator.
+        depths = torch.where(contact.wedge_valid[0], contact.depth_m[0], 0.).reshape(-1)
+        strip = depths.argmax()
+        fields = (contact.rake_deg, contact.surface_slope_deg, *contact.factors, contact.failure_angle_deg)
+        depth, rake, grade, ng, nc, nq, beta, delta = torch.stack(
+            [depths[strip], *(f[0].reshape(-1)[strip] for f in fields), contact.interface_friction_rad[0]]).tolist()
+        self.material.text = (f"Interface δ {delta:.4f} rad   Failure β {beta:.1f}°" if depth > 0
+                              else f"Interface δ {delta:.4f} rad   Failure β --")
+        self.wedge.text = (f"Rake {rake:.1f}°   Grade {grade:+.1f}°   Nγ {ng:.2f}   Nc {nc:.2f}   Nq {nq:.2f}"
+                           if depth > 0 else "Blade / surface: --")

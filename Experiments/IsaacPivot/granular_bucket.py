@@ -8,7 +8,7 @@ from math import cos, radians, sin
 
 import torch
 
-from .asset_model import REAR
+from .asset_model import REAR, TOOTH_TILT_DEG
 
 
 # The last segment bridges the measured wear plate and the cutting tip for volume counting.
@@ -22,7 +22,7 @@ _INTERCEPTS = [z - m * x for (x, z), m in zip(_PROFILE, _SLOPES)]
 _HALF_WIDTH = 0.355 - 0.013  # Inner cheek face in asset_model.py.
 
 
-def _rotate(points, quat, inverse=False):
+def rotate_bucket_vectors(points, quat, inverse=False):
     """Rotate per-environment vectors or batches of vectors by unit WXYZ quaternions."""
     if points.ndim == quat.ndim + 1:
         quat = quat.unsqueeze(-2)
@@ -35,13 +35,13 @@ def _rotate(points, quat, inverse=False):
 def to_bucket_local(points, bucket_pos, bucket_quat):
     """Map positions shaped (E,3) or (E,P,3) into the corresponding bucket link."""
     origin = bucket_pos.unsqueeze(-2) if points.ndim == bucket_pos.ndim + 1 else bucket_pos
-    return _rotate(points - origin, bucket_quat, inverse=True)
+    return rotate_bucket_vectors(points - origin, bucket_quat, inverse=True)
 
 
 def from_bucket_local(points, bucket_pos, bucket_quat):
     """Map positions in the bucket link back into the frame in which bucket_pos is given."""
     origin = bucket_pos.unsqueeze(-2) if points.ndim == bucket_pos.ndim + 1 else bucket_pos
-    return _rotate(points, bucket_quat) + origin
+    return rotate_bucket_vectors(points, bucket_quat) + origin
 
 
 def inside_bucket(local_points):
@@ -61,7 +61,7 @@ def spawn_at_mouth(lateral, radius=0.10):
     lateral = torch.as_tensor(lateral)
     if not lateral.is_floating_point():
         lateral = lateral.float()
-    angle = radians(30)
+    angle = radians(TOOTH_TILT_DEG)
     # Start at the open-side corner of the teeth. Leave room on the open side for
     # the full clod and a little room behind the tooth ends so a curled bucket can catch it.
     heel_offset = 0.125 + 0.65 * radius
@@ -80,7 +80,7 @@ def tooth_loading_sites(lateral, radius):
     face. Their common corner has a circular sphere-clearance arc. Use its
     bisector, outside both steel and the mouth polygon.
     """
-    c, s = cos(radians(30)), sin(radians(30))
+    c, s = cos(radians(TOOTH_TILT_DEG)), sin(radians(TOOTH_TILT_DEG))
     arc = (radius + .005) / 2**.5
     along, normal = -.125 - arc, -.060 - arc
     x, z = 1.10 + c * along + s * normal, .09 - s * along + c * normal

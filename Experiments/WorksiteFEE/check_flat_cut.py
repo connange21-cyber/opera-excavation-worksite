@@ -5,6 +5,7 @@ cutting and clod contact path. World coordinates are Isaac (forward, left, up).
 """
 import argparse
 import csv
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -16,7 +17,7 @@ import torch
 from Experiments.IsaacPivot.asset_model import REAR
 from Experiments.IsaacPivot.granular_bucket import inside_bucket, to_bucket_local
 from Experiments.IsaacPivot.soil_task_model import CELL_AREA
-from .fee_model import SoilMaterial
+from .fee_model import sample_soil
 from .physical_soil import PhysicalSoil
 from .rig import read_instruments
 
@@ -118,9 +119,10 @@ def run_trial(world, output, cases=CASES, grain_stream=None, check_discharge=Fal
 
     world.soil_enabled = True
     snap = world.reset(yaw_deg=values("yaw"), joints_deg=values("joints"))
-    zero = SoilMaterial("zero", 0., 0., world.settings["density_kg_m3"])
-    world.fee_contact.reset(ids, [zero] * len(cases))
-    world.materials[:] = [zero] * len(cases)
+    zero = [replace(sample_soil(world.settings, case["seed"]), profile="zero", cohesion_pa=0., friction_deg=0.)
+            for case in cases]
+    world.fee_contact.reset(ids, zero)
+    world.materials[:] = zero
     soil = MeasuredSoil(world)
     if grain_stream is not None:
         soil.cases, soil.slot_ids, soil.grain_index = cases, {}, [0] * len(cases)
@@ -170,6 +172,18 @@ def run_trial(world, output, cases=CASES, grain_stream=None, check_discharge=Fal
                       cut_l=soil.cut_total*1000, cut_a_l=soil.cut_in_a*1000,
                       cut_outside_l=(soil.cut_total-soil.cut_in_a)*1000, payload_l=soil.payload_m3*1000,
                       grains=soil.spawned_count, yield_tick=world.yielded, balance_error_l=1000*balance)
+        contact = world.fee_contact
+        # Record one real contact per lane. A bank can engage an outer tooth while the centre stays dry.
+        engaged_depth = torch.where(contact.wedge_valid, contact.depth_m, 0.)
+        strip = engaged_depth.argmax(1) if engaged_depth.ndim == 2 else None
+        for name, measurement in (("fee_depth_m", engaged_depth), ("rake_deg", contact.rake_deg),
+                                  ("surface_slope_deg", contact.surface_slope_deg),
+                                  ("failure_angle_deg", contact.failure_angle_deg),
+                                  ("n_gamma", contact.factors[0]), ("n_c", contact.factors[1]),
+                                  ("n_q", contact.factors[2])):
+            fields[name] = measurement[ids, strip] if strip is not None else measurement
+        fields["fee_horizontal_limit_n"] = contact.threshold_n
+        fields["delta_rad"] = contact.interface_friction_rad
         if grain_stream is not None:
             fields.update(zip(("bucket_origin_x","bucket_origin_y","bucket_origin_z"),
                               snap["bucket_position"].unbind(-1)))

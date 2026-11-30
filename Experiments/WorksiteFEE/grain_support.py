@@ -4,23 +4,33 @@ import torch
 from Experiments.IsaacPivot.soil_task_model import CELL_SIZE_M, LOW_XY_M
 
 
-def surface_contact(height, xyz, radius):
-    """Sample the bilinear patch tangent plane and the sphere-to-plane signed distance."""
+def height_and_gradient(height, xyz):
+    """Current bilinear surface and (dz/dx, dz/dy) at (E,3) or (E,K,3) points."""
     size = height.shape[-1]
-    cell = ((xyz[..., :2] - LOW_XY_M) / CELL_SIZE_M - .5).nan_to_num().clamp(0, size - 1)
+    raw = (xyz[..., :2] - LOW_XY_M) / CELL_SIZE_M - .5
+    cell = raw.nan_to_num().clamp(0, size - 1)
     lo = cell.long().clamp_max(size - 2)
     fx, fy = (cell - lo).unbind(-1)
     i, j = lo.unbind(-1)
-    lanes = torch.arange(len(height), device=height.device)[:, None]
+    lanes = torch.arange(len(height), device=height.device)
+    if xyz.ndim == 3:
+        lanes = lanes[:, None]
     h00, h10 = height[lanes, i, j], height[lanes, i + 1, j]
     h01, h11 = height[lanes, i, j + 1], height[lanes, i + 1, j + 1]
     level = torch.lerp(torch.lerp(h00, h10, fx), torch.lerp(h01, h11, fx), fy)
     dx = torch.lerp(h10 - h00, h11 - h01, fy) / CELL_SIZE_M
     dy = torch.lerp(h01 - h00, h11 - h10, fx) / CELL_SIZE_M
-    normal = torch.nn.functional.normalize(torch.stack((-dx, -dy, torch.ones_like(dx)), dim=-1), dim=-1)
+    gradient = torch.stack((dx, dy), dim=-1)
+    return level, torch.where((raw >= 0) & (raw <= size - 1), gradient, 0.)
+
+
+def surface_contact(height, xyz, radius):
+    """Sample the bilinear patch tangent plane and the sphere-to-plane signed distance."""
+    level, gradient = height_and_gradient(height, xyz)
+    normal = torch.nn.functional.normalize(torch.cat((-gradient, torch.ones_like(level)[..., None]), dim=-1), dim=-1)
     gap = (xyz[..., 2] - level) * normal[..., 2] - radius
     # PhysX already supports the flat roadbed. Pits in the raster do not cut that collider.
-    in_bounds = ((xyz[..., :2] >= LOW_XY_M) & (xyz[..., :2] < LOW_XY_M + size * CELL_SIZE_M)).all(-1)
+    in_bounds = ((xyz[..., :2] >= LOW_XY_M) & (xyz[..., :2] < LOW_XY_M + height.shape[-1] * CELL_SIZE_M)).all(-1)
     raised = (level > .001) & in_bounds
     return normal, gap, raised
 

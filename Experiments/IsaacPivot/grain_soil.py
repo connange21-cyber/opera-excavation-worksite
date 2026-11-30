@@ -50,6 +50,10 @@ class GrainSoil:
 
     def surface_height(self, point_xy):
         """Bilinearly sample the recorded mound at one XY or XYZ, in metres."""
+        return self.surface_height_and_gradient(point_xy)[0]
+
+    def surface_height_and_gradient(self, point_xy):
+        """Return elevation and the XY derivatives of that same bilinear patch."""
         xy = np.asarray(point_xy, dtype=float)[:2]
         fractional = ((xy - self.positions[0]) / self.cell_size).clip(0, self.grid_size - 1)
         lo = fractional.astype(int)
@@ -57,7 +61,12 @@ class GrainSoil:
         fx, fy = fractional - lo
         near = (1 - fx) * self.height[lo[0], lo[1]] + fx * self.height[hi[0], lo[1]]
         far = (1 - fx) * self.height[lo[0], hi[1]] + fx * self.height[hi[0], hi[1]]
-        return float((1 - fy) * near + fy * far)
+        dx0 = self.height[hi[0], lo[1]] - self.height[lo[0], lo[1]]
+        dx1 = self.height[hi[0], hi[1]] - self.height[lo[0], hi[1]]
+        dx = ((1 - fy) * dx0 + fy * dx1) / self.cell_size
+        dy = (far - near) / self.cell_size
+        gradient = np.where((xy >= self.positions[0]) & (xy <= self.positions[-1]), (dx, dy), 0.)
+        return float((1 - fy) * near + fy * far), gradient
 
     def inside_fill(self, points):
         """Accept one or many world-local positions; B is a 2.9 m square in plan."""
