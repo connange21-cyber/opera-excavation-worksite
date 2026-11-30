@@ -20,6 +20,7 @@ public static class WorksiteTrainer
         ? "worksite-mean95-and-success95-of100-pivot-rear-v2"
         : "worksite-mean95-and-success95-of100-v1";
     internal const string ScoopAlignmentRule = "fixed-bearing-reachable-stationary-v1";
+    const string ScoopHoldRule = "retained-a-volume-2s-v1";
     const string GateMetric = "mean_phase_score_and_success_rate";
 
     [Serializable]
@@ -45,7 +46,7 @@ public static class WorksiteTrainer
         public int phase;
         public string phaseName, stepId;
         public string evaluationRule; // Absent in checkpoints certified under the older 80% rule.
-        public string scoopAlignmentRule;
+        public string scoopAlignmentRule, scoopHoldRule;
         // One cumulative policy episode per mastered reward component (zero = not yet mastered).
         public int[] phasePassedAt;
         public Settings settings;
@@ -84,7 +85,7 @@ public static class WorksiteTrainer
         if (settings.fee && (settings.stage != "scoop" || settings.phase != 5 || settings.autoAdvance ||
             string.IsNullOrWhiteSpace(settings.resumeFrom) || settings.additionalEpisodes < 1 || settings.saveEvery < 1))
             throw new ArgumentException("Unity FEE fine-tuning requires a 4A scoop checkpoint, phase 5, positive additionalEpisodes and saveEvery.");
-        var stagePhases = WorksiteJob.PhaseNames(settings.stage);
+        var stagePhases = WorksiteJob.PhaseNames(settings.stage, settings.fee);
         if (settings.phase < 0 || settings.phase > stagePhases.Length)
             throw new ArgumentException($"Phase must be 1–{stagePhases.Length} for {settings.stage}. Omit it to follow the curriculum.");
         bool singlePhase = settings.phase != 0;
@@ -97,7 +98,7 @@ public static class WorksiteTrainer
             settings.evalEvery < (settings.fee ? 0 : 1) || !float.IsFinite(settings.seconds) ||
             settings.seconds <= 0 || !float.IsFinite(settings.timeScale) || settings.timeScale <= 0 || settings.timeScale > 100)
             throw new ArgumentException("Invalid project, episode, worker, batch, evaluation or timing setting.");
-        string selected = singlePhase ? $"_{WorksiteJob.StepId(settings.stage, settings.phase)}_{settings.stage}_{stagePhases[settings.phase - 1]}" : "";
+        string selected = singlePhase ? $"_{WorksiteJob.StepId(settings.stage, settings.phase, settings.fee)}_{settings.stage}_{stagePhases[settings.phase - 1]}" : "";
         string runRoot = Path.Combine(Path.GetFullPath(settings.project), "UserSettings");
         runRoot = settings.fee ? Path.Combine(runRoot, "WorksiteFEE", "UnityRuns", "4A-5") : Path.Combine(runRoot, "WorksiteRuns");
         string suite = Directory.CreateDirectory(Path.Combine(runRoot,
@@ -157,17 +158,21 @@ public static class WorksiteTrainer
                 var model = resume.Length > 0 ? DigOnlyPpoPolicy.LoadWorksite(resume, stage, settings.fee) :
                     DigOnlyPpoPolicy.CreateWorksite(stage, Seed(settings.seed, i, 0, false));
                 committed = model.Episodes;
-                string[] phases = WorksiteJob.PhaseNames(stage);
+                string[] phases = WorksiteJob.PhaseNames(stage, settings.fee);
                 info = new RunInfo { stage = stage, parentCheckpoint = resume, requestedCheckpoint = requested, startingEpisode = committed, settings = settings,
                     observationCount = settings.fee ? WorksiteFeeSoil.Inputs : WorksiteJob.Inputs,
                     actionCount = settings.fee ? WorksiteFeeSoil.PrimitiveActions : WorksiteJob.Actions(stage),
                     evaluationRule = EvaluationRuleFor(stage),
                     scoopAlignmentRule = stage == "scoop" ? ScoopAlignmentRule : null,
+                    scoopHoldRule = stage == "scoop" || stage == "dump" ? ScoopHoldRule : null,
                     phasePassedAt = resume.Length > 0 && sameEvaluationRule ? prior.phasePassedAt : null,
                     drive = sources[0], pivot = sources[1], move = sources[2], scoop = sources[3], dump = sources[4] };
                 // The earlier alignment test could pass while backing out of reach.
                 if (stage == "scoop" && prior.scoopAlignmentRule != ScoopAlignmentRule && info.phasePassedAt?.Length > 0)
                     info.phasePassedAt[0] = 0;
+                // Phase five previously tested a half-second hold. Preserve earlier phase results.
+                if (stage == "scoop" && prior.scoopHoldRule != ScoopHoldRule && info.phasePassedAt?.Length == 5)
+                    info.phasePassedAt[4] = 0;
                 RestorePhase(info, stage, committed, settings.phase);
                 // Repeating or revisiting an earlier step starts a new branch of this policy.
                 // Later evaluations of the parent do not certify the weights we are about to update.
@@ -182,7 +187,8 @@ public static class WorksiteTrainer
                 string csv = Path.Combine(directory, "episodes.csv");
                 Debug.Log($"WORKSITE CSV {csv}");
                 using var episodes = NewCsv(csv,
-                    "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg,pivot_rear_contact,pivot_edge_contacts,pivot_rear_contact_reward,pivot_edge_penalty,scoop_aim_progress_reward,scoop_aim_worsening_penalty,pivot_side_tilt_penalty,scoop_anchored_aim_deg,scoop_live_aim_deg,scoop_cut_radius_m,scoop_chassis_stopped");
+                    "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg,pivot_rear_contact,pivot_edge_contacts,pivot_rear_contact_reward,pivot_edge_penalty,scoop_aim_progress_reward,scoop_aim_worsening_penalty,pivot_side_tilt_penalty,scoop_anchored_aim_deg,scoop_live_aim_deg,scoop_cut_radius_m,scoop_chassis_stopped" +
+                    (settings.fee ? ",unit_weight_kn_m3,density_kg_m3,cohesion_pa,phi_deg,delta_rad" : ""));
                 using var evaluations = NewCsv(Path.Combine(directory, "evaluations.csv"), "episode,successes,trials,success_rate,passed,phase,phase_name,mean_phase_score,step_id,gate_metric,gate_threshold");
                 bool paused = false;
                 int milestone = settings.fee ? settings.saveEvery : Milestone;
@@ -263,7 +269,8 @@ public static class WorksiteTrainer
 
     static void RestorePhase(RunInfo info, string stage, int cutoff, int selection)
     {
-        string[] phases = WorksiteJob.PhaseNames(stage);
+        bool fee = info.settings?.fee == true;
+        string[] phases = WorksiteJob.PhaseNames(stage, fee);
         info.phasePassedAt ??= new int[phases.Length]; // Without recorded phase history, start at the first component.
         if (info.phasePassedAt.Length != phases.Length)
             throw new InvalidDataException($"Unexpected curriculum for {stage} in checkpoint run.json.");
@@ -283,7 +290,7 @@ public static class WorksiteTrainer
         }
         int firstMissing = Array.IndexOf(info.phasePassedAt, 0);
         info.phase = selection != 0 ? selection : firstMissing >= 0 ? firstMissing + 1 : phases.Length;
-        info.stepId = WorksiteJob.StepId(stage, info.phase);
+        info.stepId = WorksiteJob.StepId(stage, info.phase, fee);
         info.phaseName = phases[info.phase - 1];
     }
 
@@ -301,6 +308,10 @@ public static class WorksiteTrainer
             var defaults = JsonNode.Parse(Resources.Load<TextAsset>("WorksiteFEE/settings").text).AsObject();
             foreach (string key in new[] { "interface_friction_rad_range", "failure_angle_model" })
                 if (!sourceSettings.ContainsKey(key)) sourceSettings[key] = defaults[key].DeepClone();
+            var training = JsonNode.Parse(File.ReadAllText(Path.Combine(settings.project,
+                "Training", "WorksiteFEE", "soil-training.json"))).AsObject();
+            foreach (string key in new[] { "profiles", "unit_weight_kn_m3_range" })
+                sourceSettings[key] = training[key]?.DeepClone() ?? throw new InvalidDataException($"Training soil is missing {key}.");
             soil = sourceSettings.ToJsonString();
         }
         if (soil == null)
@@ -356,8 +367,11 @@ public static class WorksiteTrainer
     {
         var m = r.metrics;
         string reason = "\"" + r.end.Replace("\"", "\"\"") + "\"";
-        writer.WriteLine(FormattableString.Invariant(
+        writer.Write(FormattableString.Invariant(
             $"{episode},{r.totalReward:R},{(r.success ? 1 : 0)},{reason},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},{info.phase},{info.phaseName},{m.phase_score:R},{info.stepId},{layoutSeed},{m.initial_distance_m:R},{m.initial_bearing_deg:R},{(m.pivot_rear_contact ? 1 : 0)},{m.pivot_edge_contacts},{m.pivot_rear_contact_reward:R},{m.pivot_edge_penalty:R},{m.scoop_aim_progress_reward:R},{m.scoop_aim_worsening_penalty:R},{m.pivot_side_tilt_penalty:R},{m.scoop_anchored_aim_deg:R},{m.scoop_live_aim_deg:R},{m.scoop_cut_radius_m:R},{(m.scoop_chassis_stopped ? 1 : 0)}"));
+        if (info.settings.fee)
+            writer.Write(FormattableString.Invariant($",{m.unit_weight_kn_m3:R},{m.density_kg_m3:R},{m.cohesion_pa:R},{m.phi_deg:R},{m.delta_rad:R}"));
+        writer.WriteLine();
     }
 
     static string Snapshot(string directory, int episode)

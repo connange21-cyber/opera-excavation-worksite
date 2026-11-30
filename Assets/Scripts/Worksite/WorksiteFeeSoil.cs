@@ -19,7 +19,7 @@ public sealed class WorksiteFeeSoil
     [Serializable] public sealed class Settings
     {
         public float blade_width_m, rake_deg, interface_friction_deg, density_kg_m3, gravity_m_s2, surcharge_pa;
-        public float[] interface_friction_rad_range;
+        public float[] interface_friction_rad_range, unit_weight_kn_m3_range;
         public string failure_angle_model;
         public float normal_stiffness_n_m, tangential_stiffness_n_m;
         public float turn_rate_deg_s, turn_max_torque_nm, turn_gain_nm_s;
@@ -27,10 +27,19 @@ public sealed class WorksiteFeeSoil
     }
     [Serializable] public struct ManualMaterial
     {
-        // An empty profile samples the same catalog as training. Custom values use the editor's units.
         public string profile;
         public bool custom;
-        public float cohesionKpa, frictionDeg;
+        public float unitWeightKnM3, cohesionKpa, frictionDeg;
+        public static ManualMaterial PreviewDefaults => new() {
+            custom = true, unitWeightKnM3 = 19f, cohesionKpa = 30f, frictionDeg = 30f
+        };
+        public void ValidatePreview()
+        {
+            if (!custom || !float.IsFinite(unitWeightKnM3) || unitWeightKnM3 <= 0 ||
+                !float.IsFinite(cohesionKpa) || cohesionKpa < 0 ||
+                !float.IsFinite(frictionDeg) || frictionDeg < 0 || frictionDeg >= 90)
+                throw new ArgumentException("단위중량은 양수(kN/m³), 점착력은 0 이상(kPa), 내부마찰각은 0° 이상 90° 미만으로 입력하세요.");
+        }
     }
 
     readonly DigFillTrainingMap map;
@@ -45,6 +54,7 @@ public sealed class WorksiteFeeSoil
     double cosInterface, sinInterface;
     float projection;
     Vector3 nativeImpulse, terrainImpulse;
+    Vector3 pendingBladeShear, appliedBladeShear;
     readonly float[] targetsBeforeDrive = new float[3];
     int step, shearStep = -2;
     BucketRocks shearBucket;
@@ -69,12 +79,15 @@ public sealed class WorksiteFeeSoil
     public float GravityFactor { get; private set; }
     public float CohesionFactor { get; private set; }
     public float SurchargeFactor => 2 * GravityFactor;
-    public float DensityKgM3 => settings.density_kg_m3;
+    public float DensityKgM3 { get; private set; }
+    public float UnitWeightKnM3 => DensityKgM3 * settings.gravity_m_s2 / 1000f;
     public float RequiredN { get; private set; }
     public float AvailableN { get; private set; }
     public float AddedShearN { get; private set; }
     public bool Yielded { get; private set; }
+    public bool HasBladeSoilContact { get; private set; }
     public Vector3 MeasuredForce => nativeImpulse / Time.fixedDeltaTime;
+    public Vector3 BladeReaction => MeasuredForce + appliedBladeShear;
 
     static uint Draw(int seed, int episode, int index)
     {
@@ -119,6 +132,11 @@ public sealed class WorksiteFeeSoil
         var range = settings.interface_friction_rad_range;
         if (range != null && !(range.Length == 2 && range[0] >= 0 && range[0] <= range[1] && range[1] < Math.PI / 2))
             throw new InvalidOperationException("FEE interface_friction_rad_range must be two ordered angles in [0, π/2) radians.");
+        // JsonUtility.ToJson writes an unset array as [] when a Unity material is saved.
+        if (settings.unit_weight_kn_m3_range?.Length == 0) settings.unit_weight_kn_m3_range = null;
+        var weights = settings.unit_weight_kn_m3_range;
+        if (weights != null && !(weights.Length == 2 && weights[0] > 0 && weights[0] <= weights[1] && float.IsFinite(weights[1])))
+            throw new InvalidOperationException("FEE unit_weight_kn_m3_range must be two ordered positive finite values in kN/m³.");
         if (!string.IsNullOrEmpty(settings.failure_angle_model) &&
             settings.failure_angle_model != "minimum_ng" && settings.failure_angle_model != ApproximateFailureAngle)
             throw new InvalidOperationException($"Unknown FEE failure angle model: {settings.failure_angle_model}.");
@@ -148,6 +166,7 @@ public sealed class WorksiteFeeSoil
     {
         string name = "custom";
         float cohesion = material.cohesionKpa * 1000f, friction = material.frictionDeg;
+        float density = settings.density_kg_m3;
         if (!material.custom)
         {
             var profile = string.IsNullOrEmpty(material.profile)
@@ -161,7 +180,16 @@ public sealed class WorksiteFeeSoil
             name = profile.name;
             cohesion = Mathf.Lerp(profile.cohesion_pa[0], profile.cohesion_pa[1], (Draw(seed, episode, 2) >> 8) / 16777216f);
             friction = Mathf.Lerp(profile.friction_deg[0], profile.friction_deg[1], (Draw(seed, episode, 3) >> 8) / 16777216f);
+            if (settings.unit_weight_kn_m3_range is { } weights)
+            {
+                float weight = Mathf.Lerp(weights[0], weights[1], (Draw(seed, episode, 6) >> 8) / 16777216f);
+                density = weight * 1000f / settings.gravity_m_s2;
+            }
         }
+        else if (material.unitWeightKnM3 != 0)
+            density = material.unitWeightKnM3 * 1000f / settings.gravity_m_s2;
+        if (!(density > 0) || !float.IsFinite(density))
+            throw new ArgumentException("흙 밀도는 양수인 유한한 값이어야 합니다.");
         if (!float.IsFinite(cohesion) || cohesion < 0 || !float.IsFinite(friction) || friction < 0 || friction >= 90)
             throw new ArgumentException("점착력은 0 이상의 유한한 값(kPa), 내부마찰각은 0° 이상 90° 미만이어야 합니다.");
         var range = settings.interface_friction_rad_range;
@@ -181,6 +209,7 @@ public sealed class WorksiteFeeSoil
             GravityFactor = CohesionFactor = FailureAngleDeg = projection = 0f;
         }
         ProfileName = name;
+        DensityKgM3 = density;
         CohesionPa = cohesion;
         FrictionDeg = friction;
         cotBetaPhi = cotSlip;
@@ -255,7 +284,7 @@ public sealed class WorksiteFeeSoil
     }
 
     public float HorizontalLimitN(float depth) => depth <= 0 ? 0 : projection * settings.blade_width_m *
-        (settings.density_kg_m3 * settings.gravity_m_s2 * depth * depth * GravityFactor +
+        (DensityKgM3 * settings.gravity_m_s2 * depth * depth * GravityFactor +
          CohesionPa * depth * CohesionFactor + settings.surcharge_pa * depth * SurchargeFactor);
 
     public void ApplyTrackTurnAssist(BucketPivotArea rig, int track)
@@ -264,9 +293,13 @@ public sealed class WorksiteFeeSoil
     // Called after policy observation, just before the next PhysX simulation.
     public void BeginStep()
     {
+        HasBladeSoilContact = false;
         HasContactAngles = false;
         Yielded = false;
         nativeImpulse = terrainImpulse = Vector3.zero;
+        // Contact callbacks from the preceding solve queued this force for the upcoming solve.
+        appliedBladeShear = pendingBladeShear;
+        pendingBladeShear = Vector3.zero;
         RequiredN = AvailableN = AddedShearN = 0;
         step++;
         for (int i = 0; i < targetsBeforeDrive.Length; i++)
@@ -382,6 +415,7 @@ public sealed class WorksiteFeeSoil
                          rock.manager == map.Soil)) return;
         float penetration = 0;
         int edgeCount = 0;
+        bool touchingLip = false;
         Collider edge = null;
         Vector3 edgeImpulse = Vector3.zero, normals = Vector3.zero, contactCenter = Vector3.zero;
         for (int i = 0; i < collision.contactCount; i++)
@@ -391,6 +425,8 @@ public sealed class WorksiteFeeSoil
             edge = c.thisCollider;
             // The pair order is internal to PhysX. Orient the measured impulse onto the bucket.
             Vector3 impulse = Vector3.Dot(c.impulse, c.normal) < 0 ? -c.impulse : c.impulse;
+            // PhysX may report a positive-gap speculative contact before it carries any load.
+            touchingLip |= c.separation <= 0f || impulse.sqrMagnitude > 0f;
             edgeCount++;
             edgeImpulse += impulse;
             normals += c.normal;
@@ -402,6 +438,8 @@ public sealed class WorksiteFeeSoil
         // cutting zone only when every point of this collider pair is on the edge.
         if (edgeCount == collision.contactCount)
             edgeImpulse = Vector3.Dot(collision.impulse, normals) < 0 ? -collision.impulse : collision.impulse;
+        if ((!ground || !map.VirtualGoal) && (touchingLip || edgeImpulse.sqrMagnitude > 0f))
+            HasBladeSoilContact = true;
         nativeImpulse += edgeImpulse;
         if (!ground || map.VirtualGoal) return; // Navigation reports contact on a rigid roadbed.
         terrainImpulse += edgeImpulse;
@@ -461,6 +499,7 @@ public sealed class WorksiteFeeSoil
             else if (edge.attachedRigidbody is Rigidbody rb && !rb.isKinematic)
                 rb.AddForceAtPosition(extra, contactCenter);
             else missing = 0;
+            if (missing > 0) pendingBladeShear += extra;
             AddedShearN = missing;
             AvailableN = Mathf.Max(AvailableN, missing > 0 ? Mathf.Abs(mobilized) : 0);
         }

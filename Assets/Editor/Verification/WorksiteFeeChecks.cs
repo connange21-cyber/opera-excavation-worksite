@@ -12,6 +12,122 @@ public static class WorksiteFeeChecks
     const string GroundCuts = "OperaSim.Worksite.FEE.GroundCuts";
     const string HeadingCheck = "OperaSim.Worksite.FEE.HeadingCheck";
 
+    public static void RunPreviewStatistics()
+    {
+        var stats = new WorksitePreviewStatistics(hasBladeSensor: true, hasReward: true);
+        stats.StartRound(5, 8);
+        stats.Sample(2, null, 0, 5, 8);
+        if (stats.CurrentMeanBladeN.HasValue || stats.MeanFillL.HasValue)
+            throw new Exception("An airborne bucket or an unfinished session was reported as a measurement.");
+        stats.Sample(.5f, 120, 1, 15, 20);
+        stats.Sample(.5f, 0, -2, 45, 17); // Contact with zero load still contributes contact time.
+        stats.Sample(2, null, -2, 45, 18);
+        if (stats.CurrentMeanBladeN != 60 || stats.CurrentCutL != 40 || stats.CurrentFillL != 10 || stats.MeanReward.HasValue)
+            throw new Exception("Contact gating, post-settling baseline or incomplete preview statistics are incorrect.");
+        stats.FinishRound();
+        stats.StartRound(0, 4);
+        stats.Sample(3, null, 4, 10, -2);
+        if (stats.CompletedRounds != 1 || stats.CurrentMeanBladeN.HasValue || stats.CurrentFillL != -6 ||
+            stats.MeanBladeN != 60 || stats.MeanReward != -2 || stats.MeanCutL != 40 || stats.MeanFillL != 10)
+            throw new Exception("The unfinished second round changed the completed-round averages.");
+        stats.FinishRound();
+        if (stats.CompletedRounds != 2 || stats.MeanBladeN != 60 || stats.MeanReward != 1 || stats.MeanCutL != 25 || stats.MeanFillL != 2)
+            throw new Exception("A contactless episode belongs in the reward and volume averages only.");
+        stats.StartRound(0, 0);
+        stats.Sample(3, 20, 0, 0, 0);
+        stats.FinishRound();
+        if (stats.MeanBladeN != 30) throw new Exception("Blade load must be weighted by contact duration over all rounds.");
+        Debug.Log("WORKSITE PREVIEW STATISTICS PASS");
+    }
+
+    // -batchmode -quit -executeMethod WorksiteFeeChecks.RunScoopRetention
+    public static void RunScoopRetention()
+    {
+        var window = new WorksiteStageEpisode.ScoopRetentionWindow();
+        void Step(int ticks, float litres, float y, bool clear, float gain, bool success)
+        {
+            for (int i = 1; i <= ticks; i++)
+            {
+                float actual = window.Advance(.02f, litres / 1000f, y, clear, out bool done);
+                float expected = i == ticks ? gain : 0f;
+                if (Mathf.Abs(actual - expected) > .00001f || done != (i == ticks && success))
+                    throw new Exception($"4A-5 retention tick {i}/{ticks}, {litres} L: reward {actual}, expected {expected}, success {done}.");
+            }
+        }
+
+        Step(1, 60, 0, false, 0, false);
+        Step(95, 60, .15f, true, 0, false);
+        Step(5, 30, .15f, true, .4f, false); // 60 L briefly, but only 30 L stayed for 2 s.
+        Step(99, 60, .15f, true, 0, false);
+        Step(1, 60, .15f, true, .4f, true); // now 60 L continuously, total retention credit 0.8.
+        Step(1, 0, .15f, true, 0, false);
+        Step(100, 60, .15f, true, 0, false); // emptying the bucket resets the lifting reference.
+        Step(99, 60, .30f, true, 0, false);
+        Step(1, 60, .30f, false, 0, false);
+        Step(100, 60, .30f, true, 0, true); // new uninterrupted hold; same volume awards zero.
+        window = new WorksiteStageEpisode.ScoopRetentionWindow();
+        Step(1, 80, 0, false, 0, false);
+        Step(100, 80, .15f, true, 1f, true); // A fresh episode can earn at most one retention point.
+        Debug.Log("WORKSITE SCOOP RETENTION PASS");
+    }
+
+    static void VerifyDumpReward(ExcavationWorksite site, string dumpCheckpoint)
+    {
+        if (!WorksiteJob.PhaseNames("dump", true).SequenceEqual(new[] { "deposit" }) ||
+            !WorksiteJob.PhaseNames("dump").SequenceEqual(new[] { "deposit", "deliver" }))
+            throw new Exception("Unexpected FEE or legacy dump curriculum.");
+        site.SetFeeEnabled(true);
+        try
+        {
+            new WorksiteStageEpisode(site, "dump", 42, 60f, 2);
+            throw new Exception("FEE accepted the retired 4B-2 phase.");
+        }
+        catch (ArgumentOutOfRangeException) { }
+
+        // Supply measured volumes at the real handoff and at each physics tick. This makes
+        // a re-excavation and a delivery exactly at 70% independent of a learned policy.
+        var beginDump = typeof(WorksiteStageEpisode).GetMethod("BeginDump",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        var retained = typeof(SoilParticleSettings).GetProperty(nameof(SoilParticleSettings.TrainingRetainedCutSourceM3));
+        void Check(bool fee, int phase, float bonus)
+        {
+            site.SetFeeEnabled(fee);
+            var episode = new WorksiteStageEpisode(site, "dump", 42, 60f, phase);
+            episode.Tick(.6f);
+            if (!episode.NeedsScoop || episode.Tick(.02f) != 0f) throw new Exception("Dump setup credited a training reward.");
+            beginDump.Invoke(episode, new object[] { .075f, .020f }); // 75 L of A in the bucket, 20 L already in B.
+            if (fee && phase == 0 && dumpCheckpoint != null)
+            {
+                var inputs = new float[WorksiteFeeSoil.Inputs];
+                episode.Observe(inputs);
+                var policy = DigOnlyPpoPolicy.LoadWorksite(dumpCheckpoint, "dump", fee: true);
+                Debug.Log($"FEE_IMPORTED stage=dump phase={episode.PhaseName} inputs={inputs.Length} first_argmax={policy.BestAction(inputs)}");
+            }
+            void Sample(double litresInB, float expectedReward, bool done = false)
+            {
+                retained.SetValue(site.Map.Soil, litresInB / 1000d);
+                float actual = episode.Tick(.02f);
+                if (Mathf.Abs(actual - expectedReward) > .00001f || episode.Success != done || episode.Done != done)
+                    throw new Exception($"Dump (fee={fee}, phase={phase}, {litresInB} L) reward={actual}, expected={expectedReward}, end={episode.End}.");
+            }
+            Sample(20, 0);
+            Sample(50, .4f);
+            if (Mathf.Abs(episode.PhaseScore - (phase == 2 ? 0f : .4f / .7f)) > .00001f)
+                throw new Exception("Dump progress score does not match the selected phase.");
+            Sample(35, -.2f);
+            Sample(72.425, .499f);
+            Sample(72.5, .001f + bonus, true);
+            Sample(72.5, 0f, true);
+            if (episode.End != "source_retained_in_B" || episode.PhaseScore != 1f)
+                throw new Exception("Dump completed with the wrong score or reason.");
+        }
+        Check(true, 0, 1f); // Default/full-skill preview resolves to the merged phase.
+        Check(true, 1, 1f);
+        Check(false, 1, 0f);
+        Check(false, 2, 1f);
+        Debug.Log("WORKSITE FEE DUMP PASS signed progress, exact 70% threshold, single +1 bonus, legacy phases");
+    }
+
     static float[,] Heights(TerrainData data)
         => data.GetHeights(0, 0, data.heightmapResolution, data.heightmapResolution);
 
@@ -21,6 +137,36 @@ public static class WorksiteFeeChecks
         if (actual.GetLength(0) != expected.GetLength(0) || actual.GetLength(1) != expected.GetLength(1) ||
             !actual.Cast<float>().SequenceEqual(expected.Cast<float>()))
             throw new Exception("Unexpected change to the worksite heightmap.");
+    }
+
+    static void VerifyEpisodeMaterial(ExcavationWorksite site)
+    {
+        var settings = JsonUtility.FromJson<WorksiteFeeSoil.Settings>(Resources.Load<TextAsset>("WorksiteFEE/settings").text);
+        settings.profiles = new[] { new WorksiteFeeSoil.Profile {
+            name = "training", cohesion_pa = new[] { 0f, 60000f }, friction_deg = new[] { 15f, 45f }
+        } };
+        settings.unit_weight_kn_m3_range = new[] { 16f, 22f };
+        string json = JsonUtility.ToJson(settings);
+        void Check(int serial, float weight, float cohesion, float phi)
+        {
+            var soil = new WorksiteFeeSoil(site.Map, 42, serial, json);
+            if (Mathf.Abs(soil.UnitWeightKnM3 - weight) > .00001f || Mathf.Abs(soil.CohesionPa - cohesion) > .01f ||
+                Mathf.Abs(soil.FrictionDeg - phi) > .00001f || Mathf.Abs(soil.DensityKgM3 - weight * 1000 / settings.gravity_m_s2) > .001f)
+                throw new Exception($"Unexpected material at episode {serial}: {soil.UnitWeightKnM3}, {soil.CohesionPa}, {soil.FrictionDeg}.");
+        }
+        Check(0, 19.7746055f, 55163.1296f, 17.2447193f);
+        Check(1, 19.0164309f, 44544.4143f, 39.5942867f);
+        var material = WorksiteFeeSoil.ManualMaterial.PreviewDefaults;
+        material.cohesionKpa = 0f;
+        material.unitWeightKnM3 = 16f;
+        var low = new WorksiteFeeSoil(site.Map, 42, 0, json, material);
+        material.unitWeightKnM3 = 22f;
+        var high = new WorksiteFeeSoil(site.Map, 42, 0, json, material);
+        var replay = new WorksiteFeeSoil(site.Map, 271, 19, json, material);
+        if (Mathf.Abs(high.HorizontalLimitN(.2f) / low.HorizontalLimitN(.2f) - 22f / 16f) > .00001f ||
+            Mathf.Abs(replay.UnitWeightKnM3 - 22f) > .00001f || replay.CohesionPa != 0f || replay.FrictionDeg != 30f)
+            throw new Exception("Manual soil did not retain the entered material, or FEE force did not use its unit weight.");
+        Debug.Log("WORKSITE FEE MATERIAL PASS");
     }
 
     // Hold depth and material constant. Pose an actual blade on a Unity Terrain patch,
@@ -115,7 +261,7 @@ public static class WorksiteFeeChecks
         var soil = map.Soil;
         var data = map.Surface.terrainData;
         var spacing = data.heightmapScale;
-        var material = new WorksiteFeeSoil.ManualMaterial { custom = true };
+        var material = new WorksiteFeeSoil.ManualMaterial { custom = true, unitWeightKnM3 = 20f };
         site.SetFeeEnabled(true);
         site.BeginStage(42, "scoop", 2, manual: true, manualMaterial: material);
         var settings = JsonUtility.FromJson<WorksiteFeeSoil.Settings>(Resources.Load<TextAsset>("WorksiteFEE/settings").text);
@@ -165,16 +311,30 @@ public static class WorksiteFeeChecks
                 throw new Exception($"Wedge {sign}: material balance failed. heightmap={integrated}, grains={grainVolume}, A={soil.TrainingInsideCutM3}.");
             if ((double)excavate.Invoke(soil, args) != 0 || soil.TrainingDugCount != grains.Length)
                 throw new Exception("Revisiting the same failed wedge emitted soil twice.");
+            if (Math.Abs(soil.TerrainFillVolume) > 1e-8) throw new Exception("Airborne grains counted as B fill.");
+            double expectedFill = 0;
             foreach (var grain in grains)
             {
-                grain.transform.position = fill.center;
+                // In the reverse pass deposit the first grain entirely outside B.
+                bool outside = sign < 0 && grain == grains[0];
+                grain.transform.position = fill.center + (outside ? 4f * Vector3.forward : Vector3.zero);
                 soil.OnRockTerrainCollision(grain.gameObject);
+                if (outside && Math.Abs(soil.TerrainFillVolume) > 1e-8)
+                    throw new Exception("An outside deposit counted as B fill.");
+                if (!outside) expectedFill += grain.VolumeM3;
             }
             double fillTolerance = 9 * spacing.x * spacing.z * spacing.y / 32766 * grains.Length;
-            if (grains.Any(g => g && g.gameObject.activeSelf) || Math.Abs(soil.TerrainFillVolume - grainVolume) > fillTolerance)
-                throw new Exception($"Fractional grains returned {soil.TerrainFillVolume:F6} m³ to B, expected {grainVolume:F6} m³.");
+            if (grains.Any(g => g && g.gameObject.activeSelf) || Math.Abs(soil.TerrainFillVolume - expectedFill) > fillTolerance)
+                throw new Exception($"Fractional grains returned {soil.TerrainFillVolume:F6} m³ to B, expected {expectedFill:F6} m³.");
             Debug.Log($"FEE_WEDGE_GEOMETRY dir={sign} ahead_m={2 * spacing.z:F3} drop_m={farDrop:F3} reach_sample_m={3 * spacing.z:F3} " +
                       $"heightmap_l={1000 * integrated:F3} grains_l={1000 * grainVolume:F3} grains_kg={observedMass:F3} A_l={1000 * soil.TrainingInsideCutM3:F3} B_l={1000 * soil.TerrainFillVolume:F3}");
+            var patch = typeof(SoilParticleSettings).GetMethod("TryChangeTrainingHeight",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            double cutBefore = soil.TrainingInsideCutM3;
+            var recut = new object[] { fill.center, -(float)(soil.TerrainFillVolume + .010), false };
+            if (!(bool)patch.Invoke(soil, recut) || Math.Abs(soil.TerrainFillVolume + .010) > .0001 || soil.TrainingInsideCutM3 != cutBefore)
+                throw new Exception("Re-excavating below B's initial surface must produce negative net fill and zero additional A cut.");
+            Debug.Log($"FEE_PREVIEW_VOLUME_TEST B_after_recut_l={1000*soil.TerrainFillVolume:F3} A_l={1000*soil.TrainingInsideCutM3:F3}");
         }
 
         // The 6.12 mm front footprint fits between two of the 15.625 mm subcolumn centers.
@@ -383,7 +543,7 @@ public static class WorksiteFeeChecks
             {
                 if (EditorApplication.timeSinceStartup > deadline) throw new TimeoutException("Ground cut check timeout.");
                 if (!site || !site.Map || !site.Rig) return;
-                if (trial < 0) { VerifyContactRake(site); VerifyWedgeGeometry(site); Time.timeScale = 5; trial = mound; BeginCut(); return; }
+                if (trial < 0) { VerifyEpisodeMaterial(site); VerifyContactRake(site); VerifyWedgeGeometry(site); Time.timeScale = 5; trial = mound; BeginCut(); return; }
                 var soil = site.Map.Soil;
                 peak = Mathf.Max(peak, site.Fee.MeasuredForce.magnitude);
                 float t = Time.fixedTime - start;
@@ -605,6 +765,7 @@ public static class WorksiteFeeChecks
                 if (!site || !site.Map || !site.Rig) return;
                 if (phase == 0)
                 {
+                    VerifyDumpReward(site, Checkpoint("dump"));
                     site.SetFeeEnabled(true);
                     Begin();
                     // Known cross-engine vector for the shipped material catalog. A customized catalog still

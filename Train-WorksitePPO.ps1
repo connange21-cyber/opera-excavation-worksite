@@ -106,13 +106,20 @@ function Run-Unity([string]$Exe, [string[]]$Arguments, [string]$Log) {
 $logs = [IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'Logs')).FullName
 $id = [Guid]::NewGuid().ToString('N')
 $PlayerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PlayerPath)
-# Unity bakes the saved machine and default soil into the player.
+# The player embeds the machine, soil defaults and scoop reward used by its workers.
 $machineHash = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'Assets/Prefab/zx120.prefab')).Hash
+$scoopHash = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'Assets/Scripts/Worksite/scoop/ScoopRewards.cs')).Hash
 $buildId = if ($Fee) {
     $soilHash = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'Assets/Resources/WorksiteFEE/settings.json')).Hash
-    "worksite-ver5-fee-165x29-scoop5-vt-6-11-$machineHash-$soilHash"
+    # A cached player must use the same material sampler, worker and episode recorder as the project.
+    $materialScripts = @('Worksite/WorksiteFeeSoil', 'Worksite/WorksiteFeeTerrain', 'ExcavationWorksite',
+                         'WorksiteStageEpisode', 'WorksitePpoWorker', 'WorksiteRollout', 'WorksiteTrainer')
+    $materialHashes = foreach ($script in $materialScripts) {
+        (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot "Assets/Scripts/$script.cs")).Hash
+    }
+    "worksite-ver5-fee-165x29-scoop5-vt-6-11-$machineHash-$soilHash-$($materialHashes -join '-')-$scoopHash"
 } else {
-    "worksite-v4-158x27-200ms-drive-park-axis-r10-$machineHash"
+    "worksite-v4-158x27-200ms-drive-park-axis-r10-$machineHash-$scoopHash"
 }
 $stamp = "$PlayerPath.worksite-version"
 $playerExists = Test-Path -LiteralPath $PlayerPath -PathType Leaf

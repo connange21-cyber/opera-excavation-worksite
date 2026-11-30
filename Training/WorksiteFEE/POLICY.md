@@ -10,7 +10,7 @@ Isaac Lab에서 하나의 정책으로 여러 굴삭기를 병렬 제어하며 �
 | 2-1 방향 정렬 | `pivot` | 0.2초마다 조작 29종 중 하나 | 없음 |
 | 3-1 이동 | `move` | 1초마다 0 주행 / 1 방향 정렬 | `drive`와 `pivot`이 0.2초마다 실제 조작을 선택 |
 | 4A-1~4A-5 굴착 | `scoop` | 0.2초마다 조작 29종 중 하나 | 없음 |
-| 4B-1, 4B-2 성토 | `dump` | 굴착 정책에서 흙을 인계받은 뒤 0.2초마다 조작 29종 중 하나 | 인계 전에는 `scoop`이 조작 |
+| 4B-1 성토 | `dump` | 굴착 정책에서 흙을 인계받은 뒤 0.2초마다 조작 29종 중 하나 | 인계 전에는 `scoop`이 조작 |
 
 모든 시간은 시뮬레이션 시간이다. 기본 물리 스텝은 0.02초이고 하위 정책은 한 행동을 10스텝 동안 유지한다. 시작 자세를 안정시키는 시간과 4B의 굴착 준비 구간은 현재 정책의 학습 표본에서 제외한다. 3-1의 하위 정책과 4B의 준비 정책은 확률이 가장 높은 행동을 고르며 가중치를 고정한다. [3-1 정책 전환](../../Experiments/IsaacPivot/move_task.py) · [4A·4B](../../Experiments/IsaacPivot/soil_task.py)
 
@@ -50,7 +50,7 @@ Isaac Lab에서 하나의 정책으로 여러 굴삭기를 병렬 제어하며 �
 | 158~161 | 부호 있는 붐·암·버킷·스윙 토크. 각각 100,000 / 25,000 / 50,000 / 3,200,000 N·m로 나누고 ±1 제한 |
 | 162~164 | 버킷 **날**에 작용한 외력을 차체의 전방·좌측·상방 순서로 입력. 각각 100,000 N으로 나누고 ±1 제한 |
 
-1~3단계의 가상 목표 지도는 B 관련 칸과 지형 체적을 0으로 채운다. 2-1에서는 2·3과 8·9의 방향 오차를 현재 하부 차체에서 목적지까지의 수평 방위로 갱신한다. 3-1이 pivot 하위 정책을 부를 때도 그 입력에 이 규칙을 적용한다. 22번은 기존 착지 진단값이다. 2-1 성공 판정에 쓰는 별도의 2초 연속 타이머는 `episodes.csv`의 `heading_hold_s`로 확인한다. 점착력 c와 내부마찰각 φ는 환경의 물성이고 입력에는 직접 들어가지 않는다. [기본 관측 배열](../../Experiments/IsaacPivot/observations.py) · [FEE 방향 관측](../../Experiments/WorksiteFEE/tasks.py) · [토량 관측](../../Experiments/IsaacPivot/soil_task.py) · [Unity 관측 조립](../../Assets/Scripts/ExcavationWorksite.cs)
+1~3단계의 가상 목표 지도는 B 관련 칸과 지형 체적을 0으로 채운다. 2-1에서는 2·3과 8·9의 방향 오차를 현재 하부 차체에서 목적지까지의 수평 방위로 갱신한다. 3-1이 pivot 하위 정책을 부를 때도 그 입력에 이 규칙을 적용한다. 22번은 기존 착지 진단값이다. 2-1 성공 판정에 쓰는 별도의 2초 연속 타이머는 `episodes.csv`의 `heading_hold_s`로 확인한다. 단위중량 γ, 점착력 c, 내부마찰각 φ는 에피소드의 지반 조건이며, 정책은 기존 토크·날 하중 등의 관측을 통해 그 영향을 받는다. [기본 관측 배열](../../Experiments/IsaacPivot/observations.py) · [FEE 방향 관측](../../Experiments/WorksiteFEE/tasks.py) · [토량 관측](../../Experiments/IsaacPivot/soil_task.py) · [Unity 관측 조립](../../Assets/Scripts/ExcavationWorksite.cs)
 
 ## 행동 29개
 
@@ -79,7 +79,7 @@ PPO는 원시 조작 29개 전체에서 샘플링한다. pivot에서 전·후진
 2. [1 주행](1/), [2 방향 정렬](2/), [3 이동](3/), [4 굴착](4/), [5 성토](5/) 중 해당 노트북을 연다. 설정 셀에서 `MODE="train"`, `STEP`, `ENVS`, `EPISODES`를 지정한다. 예를 들어 `ENVS=128, EPISODES=12800`은 모든 환경을 합쳐 12,800판을 추가한다. 4A에서 `AUTO_ADVANCE=True`이면 `EPISODES`는 각 세부 단계의 추가 판수 상한이다. Omniverse 약관에 동의한 뒤 실행 셀을 돌린다.
 3. 새 학습은 `POLICY=None`, 이어학습은 같은 종류의 FEE `policy.bin` 경로를 지정한다. 4A-1의 scoop을 4A-2에서 이어받을 수 있다. drive에서 pivot으로 넘어갈 때는 pivot 파일을 따로 학습한다. 3-1은 `DRIVE_POLICY`·`PIVOT_POLICY`, 4B는 `SCOOP_POLICY`가 필요하다. 학습에 쓴 하위 정책이 실행 폴더의 `children/`에 복사된다.
 4. 결과는 `UserSettings/WorksiteFEE/runs/<STEP>/<실행>/`에 저장된다. 다른 PC에서 같은 실험을 재생하려면 `policy.bin`, `fee-settings.json`, 필요한 `children/`을 함께 전달한다. 실험 비교에는 `settings.json`과 `episodes.csv`도 보관한다. 중간 정책 경로는 `checkpoints/episode-<누적회차>/policy.bin`이다.
-5. Isaac 시연은 노트북의 `MODE="preview"`에서 실행한다. Unity 시연은 **Tools → OperaSim → Worksite PPO → Preview policies**에서 **FEE 지반 · 165개 관측**을 켜고 같은 단계와 정책 파일을 선택한다. 3-1이나 4B라면 하위 파일도 각각 지정한다. 두 시연 모두 가장 높은 로짓의 행동을 실행한다. [노트북 실행기](notebook.py) · [Unity 시연 창](../../Assets/Editor/WorksitePpoPreview.cs)
+5. Isaac 시연은 노트북의 `MODE="preview"`에서 실행한다. Unity 시연은 **Tools → OperaSim → Worksite PPO → Preview policies**에서 **FEE 지반 · 165개 관측**을 켜고 같은 단계와 정책 파일을 선택한다. 3-1이나 4B라면 하위 파일도 각각 지정한다. 굴착·성토 시연에서는 단위중량(kN/m³), 점착력(kPa), 내부마찰각(°)을 직접 입력한다. 두 시연 모두 가장 높은 로짓의 행동을 실행한다. [노트북 실행기](notebook.py) · [Unity 시연 창](../../Assets/Editor/WorksitePpoPreview.cs)
 
 ### 체크포인트에 남는 정보
 

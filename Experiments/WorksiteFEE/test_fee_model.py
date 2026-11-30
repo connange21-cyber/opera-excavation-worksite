@@ -155,6 +155,18 @@ class EarthmovingForceTests(unittest.TestCase):
         self.assertGreater(opposing, 0.)
         self.assertLess(up, 0.)  # subvertical blade lifts the wedge, which loads its face downwards
 
+    def test_unit_weight_draw_changes_density_using_configured_gravity(self):
+        settings = {**self.cfg, "unit_weight_kn_m3_range": [16., 22.], "gravity_m_s2": 10.}
+        old = [sample_soil(self.cfg, 42, i) for i in range(12)]
+        draws = [sample_soil(settings, 42, i) for i in range(12)]
+        self.assertEqual(len({m.density_kg_m3 for m in draws}), len(draws))
+        for i, (original, draw) in enumerate(zip(old, draws)):
+            self.assertEqual(draw, sample_soil(settings, 42, i))
+            self.assertTrue(1600 <= draw.density_kg_m3 < 2200)
+            self.assertEqual(original, replace(draw, density_kg_m3=original.density_kg_m3))
+        constant = {**settings, "unit_weight_kn_m3_range": [19., 19.]}
+        self.assertEqual(sample_soil(constant, 12).density_kg_m3, 1900.)
+
     def test_batched_and_cached_capacities_match_scalar(self):
         soils = [sample_soil(self.cfg, 123, i) for i in range(16)]
         c = torch.tensor([s.cohesion_pa for s in soils])

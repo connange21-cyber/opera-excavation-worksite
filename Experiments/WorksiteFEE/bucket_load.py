@@ -45,12 +45,50 @@ class BucketLoadPanel:
         self.window = ui.Window("FEE bucket load", width=420, height=155)
         with self.window.frame:
             with ui.VStack(spacing=3):
+                self.preview_frame = ui.Frame(height=0, visible=False)
                 self.ground = ui.Label("Bucket / rigid ground (up): -- N")
                 self.soil = ui.Label("Blade / soil model (up): -- N")
                 self.boom = ui.Label("Boom target / actual: -- deg")
                 self.wedge = ui.Label("Blade / surface: --")
                 self.material = ui.Label("Soil / blade friction: --")
+        self.preview_rows = None
         self.next_update = 0.
+
+    def _build_preview_table(self):
+        import omni.ui as ui
+
+        self.window.width = max(self.window.width, 510)
+        self.window.height = max(self.window.height, 310)
+        self.preview_frame.visible = True
+        self.preview_rows = []
+        with self.preview_frame:
+            with ui.VStack(spacing=2, height=0):
+                self.preview_progress = ui.Label("", height=20)
+                with ui.HStack(height=18):
+                    ui.Spacer(width=225)
+                    ui.Label("Shown episode")
+                    ui.Label("Completed mean")
+                for title, hint in (
+                    ("Mean blade reaction in contact (N)", "Force magnitude averaged over time while the blade touches the ground or soil grains. A dash means no contact was measured."),
+                    ("Episode reward (points)", "Total reward for this episode and average return per completed episode."),
+                    ("Excavation in A (L)", "Cumulative volume removed from inside cut zone A during the episode."),
+                    ("Net fill in B (L)", "Change in terrain volume inside fill zone B since the episode began. Settled deposits increase this value and excavation in B decreases it."),
+                ):
+                    with ui.HStack(height=18):
+                        ui.Label(title, width=225, tooltip=hint)
+                        self.preview_rows.append((ui.Label("—"), ui.Label("—")))
+
+    def update_preview(self, *, completed, target, mean_blade_n, mean_reward, mean_cut_a_l, mean_fill_b_l,
+                       current_blade_n, current_reward, current_cut_a_l, current_fill_b_l):
+        if self.preview_rows is None:
+            self._build_preview_table()
+        self.preview_progress.text = f"Policy preview    {completed:,} / {target:,} episodes complete"
+        for (live, average), value, mean, fmt in zip(
+            self.preview_rows, (current_blade_n, current_reward, current_cut_a_l, current_fill_b_l),
+            (mean_blade_n, mean_reward, mean_cut_a_l, mean_fill_b_l), (",.1f", "+.3f", ",.2f", ",.2f"),
+        ):
+            live.text = "—" if value is None else format(value, fmt)
+            average.text = "—" if mean is None else format(mean, fmt)
 
     def update(self, world, readings):
         now = monotonic()

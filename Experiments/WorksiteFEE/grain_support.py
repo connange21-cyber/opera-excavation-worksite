@@ -4,6 +4,30 @@ import torch
 from Experiments.IsaacPivot.soil_task_model import CELL_SIZE_M, LOW_XY_M
 
 
+class GrainMassProperties:
+    """Update only the rigid clods in reset lanes, retaining each shape's inertia per kg."""
+
+    def __init__(self, collection):
+        self.view = collection.root_physx_view
+        self.masses = self.view.get_masses().clone()
+        self.inertias = self.view.get_inertias().clone()
+        self.inertia_per_kg = self.inertias / self.masses
+        body_ids = torch.arange(self.view.count, dtype=torch.int32, device=self.masses.device)
+        self.lane_body_ids = collection.reshape_view_to_data(body_ids[:, None]).squeeze(-1)
+
+    def set_lanes(self, lanes, mass_per_grain):
+        ids = self.lane_body_ids[torch.as_tensor(lanes, dtype=torch.long, device=self.masses.device)]
+        if not ids.numel():
+            return
+        values = torch.as_tensor(mass_per_grain, device=self.masses.device, dtype=self.masses.dtype)
+        values = values[:, None].expand_as(ids).reshape(-1, 1)
+        selected = ids.flatten()
+        self.masses[selected] = values
+        self.inertias[selected] = self.inertia_per_kg[selected] * values
+        self.view.set_masses(self.masses, selected)
+        self.view.set_inertias(self.inertias, selected)
+
+
 def height_and_gradient(height, xyz):
     """Current bilinear surface and (dz/dx, dz/dy) at (E,3) or (E,K,3) points."""
     size = height.shape[-1]

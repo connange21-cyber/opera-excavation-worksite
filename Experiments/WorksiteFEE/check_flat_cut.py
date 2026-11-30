@@ -121,7 +121,7 @@ def run_trial(world, output, cases=CASES, grain_stream=None, check_discharge=Fal
     snap = world.reset(yaw_deg=values("yaw"), joints_deg=values("joints"))
     zero = [replace(sample_soil(world.settings, case["seed"]), profile="zero", cohesion_pa=0., friction_deg=0.)
             for case in cases]
-    world.fee_contact.reset(ids, zero)
+    world.reset_soil_materials(ids, zero)
     world.materials[:] = zero
     soil = MeasuredSoil(world)
     if grain_stream is not None:

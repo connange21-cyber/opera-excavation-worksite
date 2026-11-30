@@ -98,6 +98,9 @@ class PhysicalSoil(WorksiteSoil):
         self.cut_grid_m3.index_add_(0, lanes, a_bins * ((after.clamp_min(0)-before.clamp_min(0))*CELL_AREA)[:, None])
         self.fill_grid_m3.index_add_(0, lanes, b_bins * (((-after).clamp_min(0)-(-before).clamp_min(0))*CELL_AREA)[:, None])
         if cut is not None:
+            metrics = getattr(self.world, "preview_metrics", None)
+            if metrics is not None:
+                metrics.record_cut_a(lanes, cut * in_a)
             deposit = self._deposited[location]
             a_fraction = (self._deposited_a[location] / deposit.clamp_min(1e-12)).clamp(0, 1)
             recut = torch.minimum(cut, deposit)
@@ -116,7 +119,7 @@ class PhysicalSoil(WorksiteSoil):
         normal, gap, raised = surface_contact(self.height, xyz, self.radius)
         forces, torques = contact_wrench(normal, gap, raised & self.live & active[:, None],
                                          data.object_com_lin_vel_w, data.object_com_ang_vel_w, self.radius,
-                                         self.world.grain_mass, dt, self.world.settings["gravity_m_s2"])
+                                         self.world.grain_mass_by_lane, dt, self.world.settings["gravity_m_s2"])
         view = self.bodies.root_physx_view
         view.apply_forces_and_torques_at_position(
             force_data=self.bodies.reshape_data_to_view(forces).contiguous(),

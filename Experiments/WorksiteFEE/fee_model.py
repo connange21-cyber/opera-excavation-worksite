@@ -21,7 +21,7 @@ _U32_MASK = 0xffffffff
 _GOLDEN = 0x9e3779b9
 
 
-def load_settings(path=None, *, training_preset=None):
+def load_settings(path=None, *, training_preset=None, preview_soil=None):
     """Resolve a full snapshot or soil override against the common machine settings."""
     settings = json.loads(DEFAULT_SETTINGS.read_text(encoding="utf-8-sig"))
     if path is not None:
@@ -32,11 +32,27 @@ def load_settings(path=None, *, training_preset=None):
             settings.pop("interface_friction_rad_range", None)
         if "blade_width_m" in override and "interface_friction_deg" in override:
             settings.pop("failure_angle_model", None)
+        if "density_kg_m3" in override and "unit_weight_kn_m3_range" not in override:
+            settings.pop("unit_weight_kn_m3_range", None)
         settings.update(override)
     if training_preset is not None:
         # Warm starts keep the saved drive and FEE constants, but take the current
         # training soil. A preview instead uses its archived settings as written.
-        settings.update(json.loads(Path(training_preset).read_text(encoding="utf-8-sig")))
+        preset = json.loads(Path(training_preset).read_text(encoding="utf-8-sig"))
+        if "density_kg_m3" in preset and "unit_weight_kn_m3_range" not in preset:
+            settings.pop("unit_weight_kn_m3_range", None)
+        settings.update(preset)
+    if preview_soil is not None:
+        gamma, cohesion, phi = preview_soil
+        if (not all(math.isfinite(v) for v in (gamma, cohesion, phi))
+                or gamma <= 0 or cohesion < 0 or not 0 <= phi < 90):
+            raise ValueError("Preview soil needs positive γ (kN/m³), nonnegative c (kPa) and 0 ≤ φ < 90°.")
+        gravity = settings["gravity_m_s2"]
+        if not math.isfinite(gravity) or gravity <= 0:
+            raise ValueError("gravity_m_s2: expected a finite positive value")
+        settings.pop("unit_weight_kn_m3_range", None)
+        settings["density_kg_m3"] = gamma * 1000. / gravity
+        settings["profiles"] = [dict(name="manual", cohesion_pa=[cohesion*1000.] * 2, friction_deg=[phi] * 2)]
     positive = ("blade_width_m", "density_kg_m3", "gravity_m_s2", "tangential_stiffness_n_m",
                 "normal_stiffness_n_m", "max_indent_force_n")
     for key in (*positive, "surcharge_pa", "normal_damping_ns_m"):
@@ -51,6 +67,12 @@ def load_settings(path=None, *, training_preset=None):
                 or any(type(v) not in (float, int) or not math.isfinite(v) for v in bounds)
                 or not 0 <= bounds[0] <= bounds[1] < math.pi / 2):
             raise ValueError("interface_friction_rad_range must contain two ordered radians in [0, π/2).")
+    if "unit_weight_kn_m3_range" in settings:
+        bounds = settings["unit_weight_kn_m3_range"]
+        if (not isinstance(bounds, list) or len(bounds) != 2
+                or any(type(v) not in (float, int) or not math.isfinite(v) for v in bounds)
+                or not 0 < bounds[0] <= bounds[1]):
+            raise ValueError("unit_weight_kn_m3_range must contain two ordered positive unit weights in kN/m³.")
     if settings.get("failure_angle_model", "minimum_ng") not in ("minimum_ng", "vt_6_11"):
         raise ValueError("Unknown FEE failure_angle_model.")
     if "mound_height_m" in settings:
@@ -107,7 +129,12 @@ def sample_soil(settings, seed, episode=0, profile=None):
         low, high = settings["interface_friction_rad_range"]
         fraction = (_draw(seed, episode, 5) >> 8) / (1 << 24)
         delta = low + fraction * (high - low)
-    return SoilMaterial(selected["name"], *values, settings["density_kg_m3"], delta)
+    density = settings["density_kg_m3"]
+    if "unit_weight_kn_m3_range" in settings:
+        low, high = settings["unit_weight_kn_m3_range"]
+        fraction = (_draw(seed, episode, 6) >> 8) / (1 << 24)
+        density = (low + fraction * (high - low)) * 1000. / settings["gravity_m_s2"]
+    return SoilMaterial(selected["name"], *values, density, delta)
 
 
 def sample_mound_height(settings, seed, episode):

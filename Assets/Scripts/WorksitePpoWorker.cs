@@ -17,6 +17,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
     readonly Dictionary<string, DigOnlyPpoPolicy> children = new();
     readonly Dictionary<string, (string path, bool fee)> childPaths = new();
     WorksiteStageEpisode episode;
+    ExcavationWorksite previewSite;
     WorksiteJob job;
     DigOnlyPpoPolicy policy;
     DigOnlyPpoPolicy.Step lastChoice;
@@ -34,6 +35,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
     public int PreviewSeed { get; private set; }
     public bool PreviewComplete => preview && !stopping && !Running && PreviewRound == PreviewRounds && episode?.Done == true;
     public float? PreviewHeadingHoldSeconds => episode?.HeadingHoldSeconds;
+    public WorksitePreviewStatistics PreviewStatistics { get; private set; }
     public event Action<ExcavationWorksite> PreviewRoundStarted;
     public bool Running => job != null && !stopping;
     public string Status { get; private set; } = "";
@@ -129,7 +131,13 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         PreviewRounds = rounds;
         PreviewRound = 1;
         preview = true;
+        PreviewStatistics = new WorksitePreviewStatistics(settings.fee, settings.stage != "combined");
         settings = JsonUtility.FromJson<WorksiteJob>(JsonUtility.ToJson(settings));
+        if (settings.fee)
+        {
+            if (!settings.previewMaterial.custom) settings.previewMaterial = WorksiteFeeSoil.ManualMaterial.PreviewDefaults;
+            settings.previewMaterial.ValidatePreview();
+        }
         settings.evaluate = true;
         StartEpisode(settings);
     }
@@ -165,7 +173,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         // Terrain randomness and action sampling are per episode, independent of worker assignment.
         UnityEngine.Random.InitState(settings.seed);
         episode = new WorksiteStageEpisode(site, settings.stage, settings.seed, settings.seconds, settings.phase,
-                                           settings.pivotGoal, settings.simpleTurnTest);
+                                           settings.pivotGoal, settings.simpleTurnTest, preview ? settings.previewMaterial : default);
         job = settings;
         trajectory.Clear();
         lastChoice = null;
@@ -181,6 +189,9 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         Time.timeScale = settings.timeScale;
         if (preview)
         {
+            previewSite = site;
+            site.PreviewWorker = this;
+            PreviewStatistics.StartRound(site.ExcavatedAtALitres, site.NetFillAtBLitres);
             PreviewSeed = settings.seed;
             PreviewRoundStarted?.Invoke(site);
         }
@@ -217,6 +228,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
             // Only record reward *after* the preceding command has actually affected PhysX.
             decisionIn -= dt;
             primitiveIn -= dt;
+            bool settling = episode.Settling;
             float reward = episode.Tick(dt, primitiveIn <= .0001f);
             if (creditLastTick)
             {
@@ -225,6 +237,20 @@ public sealed class WorksitePpoWorker : MonoBehaviour
                 {
                     lastChoice.Reward += reward;
                     lastChoice.DurationSeconds += dt;
+                }
+            }
+            if (preview)
+            {
+                if (settling)
+                {
+                    if (!episode.Settling) PreviewStatistics.StartRound(previewSite.ExcavatedAtALitres, previewSite.NetFillAtBLitres);
+                }
+                else
+                {
+                    // Worker runs before the worksite clears contact impulses for the next solve.
+                    var soil = previewSite.Fee;
+                    float? reaction = soil != null && soil.HasBladeSoilContact ? soil.BladeReaction.magnitude : (float?)null;
+                    PreviewStatistics.Sample(dt, reaction, totalReward, previewSite.ExcavatedAtALitres, previewSite.NetFillAtBLitres);
                 }
             }
             if (episode.Done) { Finish(); return; }
@@ -304,6 +330,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         Status = $"{job.stage} / {episode.PhaseName} / {episode.End} / reward {totalReward:F3} / phase score {episode.PhaseScore:P0}";
         if (preview)
         {
+            PreviewStatistics.FinishRound();
             if (PreviewRounds > 1)
                 Debug.Log($"Worksite preview {PreviewRound}/{PreviewRounds} · seed {PreviewSeed} · {Status}");
             if (PreviewRound < PreviewRounds) queuedPreview = job;
@@ -330,4 +357,63 @@ public sealed class WorksitePpoWorker : MonoBehaviour
     }
 
     void OnDestroy() => parent?.Dispose();
+}
+
+// One preview session. The current episode stays visible until the next round starts.
+public sealed class WorksitePreviewStatistics
+{
+    readonly bool hasBladeSensor, hasReward;
+    double cutBaselineL, fillBaselineL, roundImpulseNs;
+    double completedContactSeconds, completedImpulseNs, completedReward, completedCutL, completedFillL;
+    public int CompletedRounds { get; private set; }
+    public double CurrentCutL { get; private set; }
+    public double CurrentFillL { get; private set; }
+    public double CurrentContactSeconds { get; private set; }
+    public double CurrentReward { get; private set; }
+    public double? CurrentMeanBladeN => CurrentContactSeconds > 0 ? roundImpulseNs / CurrentContactSeconds : null;
+    public double? MeanBladeN => completedContactSeconds > 0 ? completedImpulseNs / completedContactSeconds : null;
+    public double? MeanReward => hasReward && CompletedRounds > 0 ? completedReward / CompletedRounds : null;
+    public double? MeanCutL => CompletedRounds > 0 ? completedCutL / CompletedRounds : null;
+    public double? MeanFillL => CompletedRounds > 0 ? completedFillL / CompletedRounds : null;
+
+    public WorksitePreviewStatistics(bool hasBladeSensor, bool hasReward)
+    {
+        this.hasBladeSensor = hasBladeSensor;
+        this.hasReward = hasReward;
+    }
+
+    public void StartRound(double excavatedAtAL, double netFillAtBL)
+    {
+        cutBaselineL = excavatedAtAL;
+        fillBaselineL = netFillAtBL;
+        CurrentContactSeconds = roundImpulseNs = CurrentReward = CurrentCutL = CurrentFillL = 0;
+    }
+
+    public void Sample(float dt, float? contactReactionN, float rewardSoFar, double excavatedAtAL, double netFillAtBL)
+    {
+        if (hasBladeSensor && contactReactionN.HasValue)
+        {
+            CurrentContactSeconds += dt;
+            roundImpulseNs += (double)contactReactionN.Value * dt;
+        }
+        CurrentReward = rewardSoFar;
+        CurrentCutL = excavatedAtAL - cutBaselineL;
+        CurrentFillL = netFillAtBL - fillBaselineL;
+    }
+
+    public void FinishRound()
+    {
+        CompletedRounds++;
+        completedContactSeconds += CurrentContactSeconds;
+        completedImpulseNs += roundImpulseNs;
+        completedReward += CurrentReward;
+        completedCutL += CurrentCutL;
+        completedFillL += CurrentFillL;
+    }
+
+    public string CurrentText => Row("이번 판", CurrentMeanBladeN, hasReward ? CurrentReward : null, CurrentCutL, CurrentFillL);
+    public string MeanText => Row($"완료 {CompletedRounds}판 평균", MeanBladeN, MeanReward, MeanCutL, MeanFillL);
+
+    static string Row(string label, double? bladeN, double? reward, double? cutL, double? fillL)
+        => $"{label}    {bladeN?.ToString("N0") ?? "—"} N   ·   {reward?.ToString("F3") ?? "—"} 점   ·   A {cutL?.ToString("F1") ?? "—"} L   ·   B {fillL?.ToString("F1") ?? "—"} L";
 }

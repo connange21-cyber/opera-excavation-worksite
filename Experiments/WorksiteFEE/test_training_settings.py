@@ -12,14 +12,21 @@ from .fee_model import load_settings, sample_soil, TRAINING_SOIL_PRESET
 class TrainingSoilSettingsTest(unittest.TestCase):
     def resolved(self, flags):
         args = arguments(["--step", "4A-2", "--fee", *flags])
-        return load_settings(args.fee_settings, training_preset=getattr(args, "fee_training_preset", None))
+        return load_settings(args.fee_settings, training_preset=getattr(args, "fee_training_preset", None),
+                             preview_soil=args.preview_soil)
 
-    def test_new_runs_and_resume_use_current_soil_but_old_preview_uses_its_own_material(self):
+    def test_new_runs_and_resume_draw_material_but_preview_fixes_three_properties(self):
         fresh = self.resolved([])
         self.assertEqual(fresh["mound_height_m"], [.70, 1.40])
-        for episode in range(12):
-            sample = sample_soil(fresh, 42, episode)
-            self.assertEqual((sample.cohesion_pa, sample.friction_deg), (0., 0.))
+        self.assertEqual(fresh["unit_weight_kn_m3_range"], [16., 22.])
+        samples = [sample_soil(fresh, 42, episode) for episode in range(24)]
+        self.assertEqual(samples, [sample_soil(fresh, 42, episode) for episode in range(24)])
+        for sample in samples:
+            self.assertTrue(16 <= sample.density_kg_m3 * fresh["gravity_m_s2"] / 1000 <= 22)
+            self.assertTrue(0 <= sample.cohesion_pa <= 60_000)
+            self.assertTrue(15 <= sample.friction_deg <= 45)
+        for field in ("density_kg_m3", "cohesion_pa", "friction_deg"):
+            self.assertGreater(len({getattr(sample, field) for sample in samples}), 1)
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             old = dict(load_settings(), density_kg_m3=1550.)
@@ -28,16 +35,24 @@ class TrainingSoilSettingsTest(unittest.TestCase):
             (root / "fee-settings.json").write_text(json.dumps(old), encoding="utf-8")
             policy = save_unity(root / "checkpoints/episode-12/policy.bin", WorksitePolicy("scoop", fee=True), 12)
             preview = self.resolved(["--preview", str(policy)])
-            self.assertEqual(preview, old)
-            self.assertEqual(sample_soil(preview, 42).interface_friction_rad, math.radians(12))
+            preview_material = sample_soil(preview, 42)
+            self.assertAlmostEqual(preview_material.density_kg_m3, 19_000 / old["gravity_m_s2"])
+            self.assertEqual((preview_material.cohesion_pa, preview_material.friction_deg), (30_000, 30))
+            self.assertEqual(preview_material.interface_friction_rad, math.radians(12))
             resumed = self.resolved(["--resume", str(policy)])
             self.assertEqual(resumed["failure_angle_model"], "vt_6_11")
             self.assertEqual(resumed["interface_friction_rad_range"], [.2, .4])
             self.assertEqual(resumed["profiles"], fresh["profiles"])
             self.assertEqual(resumed["mound_height_m"], fresh["mound_height_m"])
-            self.assertEqual(resumed["density_kg_m3"], 1550.)
+            self.assertEqual([sample_soil(resumed, 42, i) for i in range(24)], samples)
             (root / "fee-settings.json").write_text(json.dumps(resumed), encoding="utf-8")
-            self.assertEqual(self.resolved(["--preview", str(policy)]), resumed)
+            manual = self.resolved(["--preview", str(policy), "--preview-soil", "17.2", "0", "0"])
+            for seed in (42, 101):
+                for i in range(3):
+                    actual = sample_soil(manual, seed, i)
+                    self.assertAlmostEqual(actual.density_kg_m3, 17_200 / resumed["gravity_m_s2"])
+                    self.assertEqual((actual.cohesion_pa, actual.friction_deg), (0, 0))
+            self.assertEqual(json.loads((root / "fee-settings.json").read_text()), resumed)
 
     def test_explicit_settings_and_height_validation(self):
         with TemporaryDirectory() as tmp:

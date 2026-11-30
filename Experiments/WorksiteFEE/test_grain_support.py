@@ -53,3 +53,11 @@ class GrainSupportTest(unittest.TestCase):
         self.assertLessEqual(abs(force[0]), .5 * force[2])
         self.assertGreater(torque[1], 0.)
         torch.testing.assert_close(torque[1], -.1 * force[0])
+
+    def test_surface_support_uses_mass_of_each_lane_for_all_clods(self):
+        normals = torch.tensor([0., 0., 1.]).expand(2, 3, 3)
+        gaps = torch.zeros(2, 3)
+        masses = torch.tensor([[5.], [8.]])
+        force, _ = contact_wrench(normals, gaps, gaps == 0, torch.zeros_like(normals),
+                                  torch.zeros_like(normals), .1, masses, .02, 9.81)
+        torch.testing.assert_close(force[..., 2], (masses * 9.81).expand_as(gaps))

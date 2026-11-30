@@ -90,6 +90,8 @@ class FeeMove(LoadObservations, MoveTask):
 
 
 class FeeSoil(LoadObservations, SoilTask):
+    dump_success_bonuses = {1: 1.}
+
     def create_soil(self):
         from .physical_soil import PhysicalSoil
         return PhysicalSoil(self.world)

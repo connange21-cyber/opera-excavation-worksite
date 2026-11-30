@@ -1,8 +1,9 @@
 {
   "mound_height_m": [0.70, 1.40],
+  "unit_weight_kn_m3_range": [16.0, 22.0],
   "interface_friction_rad_range": [0.2, 0.4],
   "failure_angle_model": "vt_6_11",
   "profiles": [
-    {"name": "zero", "cohesion_pa": [0.0, 0.0], "friction_deg": [0.0, 0.0]}
+    {"name": "training", "cohesion_pa": [0.0, 60000.0], "friction_deg": [15.0, 45.0]}
   ]
 }

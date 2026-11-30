@@ -31,7 +31,8 @@ public sealed partial class WorksiteStageEpisode
     public string CombinedSkill { get; private set; } = "move";
 
     public WorksiteStageEpisode(ExcavationWorksite site, string stage, int seed, float seconds, int phase = 0,
-                                string pivotGoal = null, bool simpleTurnTest = false)
+                                string pivotGoal = null, bool simpleTurnTest = false,
+                                WorksiteFeeSoil.ManualMaterial previewMaterial = default)
     {
         this.site = site ? site : throw new ArgumentNullException(nameof(site));
         if (!(seconds > 0) || !float.IsFinite(seconds)) throw new ArgumentOutOfRangeException(nameof(seconds));
@@ -53,7 +54,15 @@ public sealed partial class WorksiteStageEpisode
         this.simpleTurnTest = simpleTurnTest;
         duration = seconds;
         NeedsScoop = stage == "dump";
-        site.BeginStage(seed, stage, this.phase);
+        site.BeginStage(seed, stage, this.phase, manualMaterial: previewMaterial);
+        if (site.Fee is WorksiteFeeSoil soil)
+        {
+            metrics.unit_weight_kn_m3 = soil.UnitWeightKnM3;
+            metrics.density_kg_m3 = soil.DensityKgM3;
+            metrics.cohesion_pa = soil.CohesionPa;
+            metrics.phi_deg = soil.FrictionDeg;
+            metrics.delta_rad = (float)soil.InterfaceFrictionRad;
+        }
     }
 
     // Stage 5 hands the same soil, vehicle and 158 observations to the next frozen skill.

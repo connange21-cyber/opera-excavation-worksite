@@ -12,13 +12,14 @@ FEE 환경의 1~3단계는 단단한 평면에서 주행·회전하며 관절 �
 | `interface_friction_rad_range` | [0.2, 0.4] rad | 매 재료 회차 시작 시 균등 추출하는 날–흙 마찰각 δ. 두 끝값을 같게 두면 고정 |
 | `interface_friction_deg` | 12° | 범위가 없는 이전 설정이나 재료를 지정하지 않은 기준식의 고정 δ |
 | `failure_angle_model` | `vt_6_11` | 파괴각 β 근사식. 이전 실행의 설정 사본에 이 항목이 없으면 재생 시 기존 `minimum_ng` 방식 사용 |
-| `density_kg_m3`, `gravity_m_s2`, `surcharge_pa` | 1,600 kg/m³, 9.81 m/s², 0 Pa | 흙 밀도 ρ, FEE 중력 가속도 g, 지표 상재압 q |
-| `cohesion_pa`, `friction_deg` | 아래 프로필 참조 | 점착력 c(Pa), 흙 내부마찰각 φ(°). Unity 수동 입력의 c 단위는 kPa |
+| `unit_weight_kn_m3_range` | 학습 16~22 kN/m³ | 단위중량 γ. 해당 판의 흙 밀도 ρ(kg/m³) = 1,000 × γ(kN/m³) / g |
+| `density_kg_m3`, `gravity_m_s2`, `surcharge_pa` | 1,600 kg/m³, 9.81 m/s², 0 Pa | 단위중량 범위가 없는 설정의 기준 밀도, 중력 가속도 g, 지표 상재압 q |
+| `cohesion_pa`, `friction_deg` | 학습 0~60,000 Pa, 15~45° | 점착력 c, 내부마찰각 φ. Isaac·Unity 시연 입력의 c 단위는 kPa |
 | `tangential_stiffness_n_m` | 200,000 N/m | 날 진행 방향 탄성 전단 강성 kₜ |
 | `normal_stiffness_n_m` | 60,000 N/m | 날 수직 지지 강성 kₙ, 평지 접촉하중을 눌림 깊이로 환산할 때도 사용 |
 | `normal_damping_ns_m`, `max_indent_force_n` | 400 N·s/m, 45,000 N | Isaac의 모형 수직 지지력에 적용하는 감쇠와 상한. 버킷 전체가 강체 바닥에서 받는 수직반력은 이 상한을 초과할 수 있음 |
 
-Isaac 4A·4B의 기본 학습 프로필은 **c = 0 Pa, φ = 0°**이다. 흙더미 높이는 에피소드별로 0.70~1.40 m 범위에서 추첨한다. 높이 범위의 두 값을 같게 두면 고정된다. 공통 설정에는 비교 실험용 `loose`(500~2,000 Pa, 22~30°), `firm`(45,000~80,000 Pa, 32~39°)이 있다. 시드와 재료 회차로 프로필과 c, φ를 재현할 수 있다. 사용한 설정은 실행 폴더의 `fee-settings.json`에 저장된다. Unity는 같은 프로필로 재료를 추첨할 수 있으며, Isaac의 무작위 흙더미 높이는 Isaac 학습용 설정이다. [학습 프로필](soil-training.json) · [공통 설정](../../Assets/Resources/WorksiteFEE/settings.json) · [설정 병합과 추첨](../../Experiments/WorksiteFEE/fee_model.py)
+Isaac 4A·4B와 Unity 4A-5는 각 환경의 에피소드 시작 시 γ·c·φ를 표의 세 범위에서 독립적으로 균등 추출하고 해당 판 동안 유지한다. Isaac 학습에서는 흙더미 높이도 에피소드별로 0.70~1.40 m에서 추첨한다. 시연할 때는 γ(kN/m³)·c(kPa)·φ(°)를 직접 입력한다. 초기 입력값은 각각 19, 30, 30이다. 실행에 사용한 설정은 `fee-settings.json`에 저장된다. `loose`와 `firm`은 물리 검증용 비교 프로필이다. [학습 프로필](soil-training.json) · [공통 설정](../../Assets/Resources/WorksiteFEE/settings.json) · [설정 병합과 추첨](../../Experiments/WorksiteFEE/fee_model.py)
 
 ## 1. FEE로 파괴에 필요한 힘 계산
 
@@ -49,11 +50,11 @@ N_c = \frac{1+\cot\beta\,\cot(\beta+\varphi)}{D},\quad N_q=2N_\gamma .
 \end{aligned}
 $$
 
-예를 들어 평지에서 날과 지표가 **65°**를 이루고 날 전체의 깊이가 **0.20 m**인 기준 자세의 값은 다음과 같다. 재료 회차 0, 시드 42로 각 프로필을 지정해 저장소의 스칼라 식에서 계산했다. 0/0 지반에서도 흙의 자중 항 ρgd²Nγ가 남는다. [Isaac FEE 계산](../../Experiments/WorksiteFEE/fee_model.py) · [Unity의 같은 쐐기 계수와 수평 한계](../../Assets/Scripts/Worksite/WorksiteFeeSoil.cs)
+아래 비교 시험은 평지에서 날과 지표가 65°, 날 전체 깊이 0.20 m, 단위중량 15.696 kN/m³(ρ = 1,600 kg/m³)인 고정 조건이다. 재료 회차 0, 시드 42로 각 프로필을 지정해 저장소의 스칼라 식에서 계산했다. c = 0, φ = 0°에서도 흙의 자중 항 ρgd²Nγ가 남는다. [Isaac FEE 계산](../../Experiments/WorksiteFEE/fee_model.py) · [Unity의 같은 쐐기 계수와 수평 한계](../../Assets/Scripts/Worksite/WorksiteFeeSoil.cs)
 
 | 프로필 | c (kPa) | φ | δ (rad) | β | 파괴 합력 R | 필요 수평력 F_cut |
 |---|---:|---:|---:|---:|---:|---:|
-| 학습 기본 | 0 | 0° | 0.224559 | 51.07° | 280 N | 274 N |
+| 고정 0/0 검증 | 0 | 0° | 0.224559 | 51.07° | 280 N | 274 N |
 | loose | 1.879 | 22.599° | 0.224559 | 39.77° | 1,101 N | 1,077 N |
 | firm | 77.178 | 32.524° | 0.224559 | 34.80° | 28,640 N | 28,000 N |
 
@@ -99,7 +100,7 @@ Isaac은 버킷 좌표계 안에 있는 입자로 적재량을 계산한다. 버
 
 ## 재현 방법
 
-1. 프로젝트 루트에서 설치된 Isaac Python으로 `.\UserSettings\IsaacPivot\venv\Scripts\python.exe -m unittest Experiments.WorksiteFEE.test_fee_model`을 실행한다. 같은 시드의 δ 재현, 식 (6-11)의 β, 재료별 파괴력, 전방 파괴면이 성립하지 않는 경사, 날 구간별 힘의 합을 확인한다. Isaac 학습 결과의 `episodes.csv`에는 재료 회차의 δ가 `delta_rad`로 기록된다. [테스트 코드](../../Experiments/WorksiteFEE/test_fee_model.py)
+1. 프로젝트 루트에서 설치된 Isaac Python으로 `.\UserSettings\IsaacPivot\venv\Scripts\python.exe -m unittest Experiments.WorksiteFEE.test_fee_model`을 실행한다. 같은 시드의 δ 재현, 식 (6-11)의 β, 재료별 파괴력, 전방 파괴면이 성립하지 않는 경사, 날 구간별 힘의 합을 확인한다. Isaac 학습 결과의 `episodes.csv`에서 `unit_weight_kn_m3`, `cohesion_pa`, `phi_deg`, `delta_rad`로 각 판에 쓴 재료를 확인한다. 시연에 점착력을 입력할 때는 CSV 값을 1,000으로 나누어 kPa로 바꾼다. [테스트 코드](../../Experiments/WorksiteFEE/test_fee_model.py)
 2. 물리 검증 노트북의 센서·지반 비교 셀은 공중의 날에 알려진 기준 하중을 가해 센서와 대조한다. 이어 같은 조작으로 `loose`와 `firm`의 파괴 스텝과 실제 분리 체적을 비교한다. 평지 보정 셀은 c = 0, φ = 0에서 보정 전후를, 시드 42 입자 추적 셀은 들었을 때 남은 입자와 기울인 뒤 빠진 입자를 기록한다. 결과는 `UserSettings/WorksiteFEE/verification/` 아래에 저장된다. [물리 검증 노트북](FEE_물리검증.ipynb) · [힘 센서 검증 기준](../../Experiments/WorksiteFEE/verify.py)
-3. Unity 수동 시연은 **Tools → OperaSim → Worksite PPO → FEE 굴착 수동 테스트**에서 연다. 맵 시드와 재료를 선택하고 절삭 방향의 가용력·필요력, 버킷 전체 수직반력, 붐 목표각·실제각을 확인한다. [수동 비교 절차](README.md)
+3. Unity 수동 시연은 **Tools → OperaSim → Worksite PPO → FEE 굴착 수동 테스트**에서 연다. 맵 시드와 단위중량·점착력·내부마찰각을 입력하고 절삭 방향의 가용력·필요력, 버킷 전체 수직반력, 붐 목표각·실제각을 확인한다. [수동 비교 절차](README.md)
 4. Unity 배치 검증의 `WorksiteFeeChecks.RunGroundCuts`는 날 앞뒤의 지형 단면, 파괴면 재통과 시 중복 제거, 지형·입자·재퇴적 토량, 정지 하중과 평지 굴착을 검사한다. `WorksiteFeeStrokeChecks.Run`은 시드 42의 실제 굴삭기에서 붐을 계속 누르는 경우와 잠깐 하중을 푼 뒤 암을 당기는 경우를 각각 재현한다. 콘솔의 `FEE_RIG_STROKE`에서 접촉 중 정체 시간, 관입 깊이, 인양 후 적재량을 비교할 수 있다. [지형 검증](../../Assets/Editor/Verification/WorksiteFeeChecks.cs) · [동일 조작 비교](../../Assets/Editor/Verification/WorksiteFeeStrokeChecks.cs)

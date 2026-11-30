@@ -18,12 +18,14 @@ public sealed class WorksiteJob
         new[] { "align", "cut", "load", "lift", "hold" }, new[] { "deposit", "deliver" }
     };
     static readonly string[] FeePivotPhases = { "heading_align" };
+    static readonly string[] FeeDumpPhases = { "deposit" };
     public string stage, policy, drive, pivot, move, scoop, dump;
     // Empty preserves the original PPO task. APPO jobs select native, near, medium, or a signed angle.
     public string pivotGoal;
     public bool simpleTurnTest;
     public bool fee;
     public int materialEpisode;
+    public WorksiteFeeSoil.ManualMaterial previewMaterial;
     public int episode, seed, version, phase;
     public float seconds, timeScale = 100f;
     public bool evaluate;
@@ -47,8 +49,11 @@ public sealed class WorksiteJob
         joint = action % BucketPivotArea.ActionCount;
     }
 
-    public static string[] PhaseNames(string stage, bool fee = false) =>
-        fee && stage == "pivot" ? FeePivotPhases : Phases[StageIndex(stage)];
+    public static string[] PhaseNames(string stage, bool fee = false) => (fee, stage) switch {
+        (true, "pivot") => FeePivotPhases,
+        (true, "dump") => FeeDumpPhases,
+        _ => Phases[StageIndex(stage)]
+    };
 
     public static void ValidatePivotGoal(string stage, int phase, string goal, bool fee = false)
     {
@@ -72,6 +77,7 @@ public sealed class WorksiteJob
 [Serializable]
 public sealed class WorksiteRolloutMetrics
 {
+    public float unit_weight_kn_m3, density_kg_m3, cohesion_pa, phi_deg, delta_rad;
     public float initial_distance_m, initial_bearing_deg;
     public float heading_hold_s;
     public float distance_m, bearing_error_deg, payload_a_m3, deposited_a_m3, cut_m3, peak_lift_m, start_dump_load_m3, elapsed_s;

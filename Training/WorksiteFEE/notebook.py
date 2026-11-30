@@ -13,7 +13,7 @@ _isaac_python, _run_isaac, _policy_file = (_shared[k] for k in ("_isaac_python",
 RESULTS = ROOT / "UserSettings/WorksiteFEE"
 STAGES = {
     "1-1": "drive", "1-2": "drive", "2-1": "pivot",
-    "3-1": "move", **{f"4A-{i}": "scoop" for i in range(1, 6)}, "4B-1": "dump", "4B-2": "dump",
+    "3-1": "move", **{f"4A-{i}": "scoop" for i in range(1, 6)}, "4B-1": "dump",
 }
 
 
@@ -57,9 +57,11 @@ def run_unity_scoop(*, policy=None, additional_episodes=1000, workers=4, batch_s
 
 def run_stage(*, step, mode="train", policy=None, children=None, envs=4, episodes=1000,
               save_every=100, seconds=60, seed=42, speed=100., preview_rounds=3, preview_speed=1.,
-              viewer=False, grains=32, settings=None, accept_eula=False, auto_advance=False):
+              preview_soil=None, viewer=False, grains=32, settings=None, accept_eula=False, auto_advance=False):
     if step in ("2-2", "2-3"):
         raise ValueError('FEE 2단계는 목적지 방향 정렬 한 단계입니다. STEP을 "2-1"로 설정하세요.')
+    if step == "4B-2":
+        raise ValueError('FEE 성토 단계가 통합되었습니다. STEP을 "4B-1"로 설정하세요. 기존 FEE dump .bin도 사용할 수 있습니다.')
     if step not in STAGES or mode not in ("train", "preview"):
         raise ValueError("STEP과 MODE를 확인하세요.")
     stage = STAGES[step]
@@ -75,6 +77,9 @@ def run_stage(*, step, mode="train", policy=None, children=None, envs=4, episode
                "--time-scale", str(preview_speed if preview else speed), "--seconds", str(seconds),
                "--save-every", str(save_every), "--seed", str(seed), "--grains", str(grains),
                "--receipt", str(receipt), *_settings_arg(settings)]
+    if preview and preview_soil is not None:
+        unit_weight, cohesion, friction = preview_soil
+        command.extend(["--preview-soil", str(unit_weight), str(cohesion), str(friction)])
     if curriculum:
         command.append("--auto-advance")
     if viewer or preview:
@@ -106,6 +111,17 @@ def run_stage(*, step, mode="train", policy=None, children=None, envs=4, episode
         raise RuntimeError(f"이번 실행의 완료 기록을 확인할 수 없습니다. {folder / 'isaac.log'}")
     if preview:
         print(f"시연 {saved['completed']}판 중 성공 {saved['successes']}판", flush=True)
+        if "blade_contact_seconds" in saved:
+            force = saved.get("mean_blade_reaction_n")
+            value = "— (날과 흙의 접촉 없음)" if force is None else f"{force:,.1f} N"
+            print(f"날이 흙에 닿은 동안의 평균 반력  {value}")
+        labels = (("mean_episode_reward", "판당 평균 보상", "+.3f", "점"),
+                  ("mean_cut_a_l", "판당 평균 절토부 A 굴착량", ",.1f", " L"),
+                  ("mean_fill_b_l", "판당 평균 성토부 B 순성토량", "+,.1f", " L"))
+        for key, label, fmt, unit in labels:
+            if saved.get(key) is not None:
+                print(f"{label}  {saved[key]:{fmt}}{unit}")
+        print(f"시연 결과 파일  {receipt}", flush=True)
         return saved
     result = Path(saved["run_dir"])
     if not all((result / name).is_file() for name in ("policy.bin", "episodes.csv")):

@@ -10,6 +10,10 @@ from .soil_task_model import BUCKET_CAPACITY_M3, WorksiteSoil
 from .task import DECIMATION, PHYSICS_DT
 
 
+SCOOP_RETENTION_SECONDS = 2.0
+DUMP_SUCCESS_FRACTION = .70
+
+
 def _polar(radius, clockwise_degrees):
     angle = torch.deg2rad(clockwise_degrees)
     return torch.stack((radius * angle.cos(), -radius * angle.sin()), dim=1)
@@ -32,10 +36,15 @@ class SoilTask(DriveTask):
                  "loaded_before_alignment", "empty_bucket_aligned", "cut_target", "load_target",
                  "loaded_lift", "loaded_and_lifted", "source_retained_in_B")
     scoop_goals = ("empty_bucket_aligned", "cut_target", "load_target", "loaded_lift", "loaded_and_lifted")
+    dump_success_bonuses = {1: 0., 2: 1.}
 
     def __init__(self, world, num_envs, device, seconds, goal, seed, *, stage, phase, scoop_policy=None):
-        if stage not in ("scoop", "dump") or not 1 <= phase <= (5 if stage == "scoop" else 2):
-            raise ValueError("Select a scoop phase 1–5 or dump phase 1–2.")
+        if stage == "dump":
+            if phase not in self.dump_success_bonuses:
+                choices = ", ".join(f"4B-{p}" for p in self.dump_success_bonuses)
+                raise ValueError(f"Available dump steps: {choices}.")
+        elif stage != "scoop" or phase not in range(1, 6):
+            raise ValueError("Select a scoop phase 1–5 or a dump phase.")
         if (stage == "dump") != (scoop_policy is not None):
             raise ValueError("Only the dump stage uses a frozen scoop policy to prepare each load.")
         super().__init__(world, num_envs, device, seconds, goal, seed)
@@ -57,6 +66,13 @@ class SoilTask(DriveTask):
         self.last_load = torch.zeros_like(self.time)
         self.last_lift = torch.zeros_like(self.time)
         self.minimum_loaded_z = torch.full_like(self.time, torch.inf)
+        if self.scoop_phase == 5:
+            # All lanes share a physical tick; resets clear only the affected column.
+            ticks = math.ceil(SCOOP_RETENTION_SECONDS / PHYSICS_DT)
+            self.retained_load_window = self.time.new_zeros((ticks, self.n))
+            self.retained_load_slot = 0
+            self.best_retained_load = torch.zeros_like(self.time)
+            self.minimum_carry_z = torch.full_like(self.time, torch.inf)
         self.phase_score = torch.zeros_like(self.time)
         self.start_dump_load_m3 = torch.zeros_like(self.time)
         self.retained_at_start = torch.zeros_like(self.time)
@@ -136,6 +152,10 @@ class SoilTask(DriveTask):
                       self.start_dump_load_m3, self.retained_at_start, self.prior_delivery):
             field[ids] = 0.
         self.minimum_loaded_z[ids] = torch.inf
+        if self.scoop_phase == 5:
+            self.retained_load_window[:, ids] = 0.
+            self.best_retained_load[ids] = 0.
+            self.minimum_carry_z[ids] = torch.inf
 
     def _start_settled(self, ids):
         self._reset_reference(ids)
@@ -236,9 +256,20 @@ class SoilTask(DriveTask):
             self.phase_score = torch.where(valid, lift, self.phase_score)
             return gain, valid & (lift >= .999)
         clear = (tip[:, 2] >= self.soil.surface_height(tip) + .08) & ~self.s["bucket_grounded"].bool()
-        self.hold = torch.where(valid, torch.where(loaded & (lift >= .999) & clear, self.hold + PHYSICS_DT, 0.), self.hold)
-        success = valid & (self.hold + .0001 >= .5)
-        return gain + success.float(), success
+        # Existing policies observe this loaded-lift timer in slot 22.
+        self.hold = torch.where(valid, torch.where(loaded & (lift >= .999) & clear,
+                                                  self.hold + PHYSICS_DT, 0.), self.hold)
+        # Partial A loads can also earn retention credit after a 15 cm lift.
+        carry_low = torch.where(load > 0, torch.minimum(self.minimum_carry_z, tip[:, 2]), torch.inf)
+        self.minimum_carry_z = torch.where(valid, carry_low, self.minimum_carry_z)
+        elevated = tip[:, 2] - carry_low >= .15 * .999
+        self.retained_load_window[self.retained_load_slot] = torch.where(valid & elevated & clear, load, 0.)
+        self.retained_load_slot = (self.retained_load_slot + 1) % self.retained_load_window.size(0)
+        # The smallest load across every tick in this window survived the full two seconds.
+        held_load = self.retained_load_window.amin(dim=0)
+        improvement = (held_load - self.best_retained_load).clamp_min(0)
+        self.best_retained_load += improvement
+        return gain + improvement, valid & (held_load + 1e-6 >= .8)
 
     def _start_dump(self, ids):
         self.needs_scoop[ids] = False
@@ -254,9 +285,9 @@ class SoilTask(DriveTask):
         gain = delivered - self.prior_delivery
         self.prior_delivery = torch.where(valid, delivered, self.prior_delivery)
         if self.phase == 1:
-            self.phase_score = torch.where(valid, (delivered / .7).clamp(0, 1), self.phase_score)
-        success = valid & (delivered + 1e-6 >= .7)
-        return gain + (success.float() if self.phase == 2 else 0.), success
+            self.phase_score = torch.where(valid, (delivered / DUMP_SUCCESS_FRACTION).clamp(0, 1), self.phase_score)
+        success = valid & (delivered + 1e-6 >= DUMP_SUCCESS_FRACTION)
+        return gain + self.dump_success_bonuses[self.phase] * success.float(), success
 
     @torch.no_grad()
     def step(self, actions):

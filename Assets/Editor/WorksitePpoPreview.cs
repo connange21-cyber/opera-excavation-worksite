@@ -14,7 +14,7 @@ public sealed class WorksitePpoPreview : EditorWindow
     static readonly string[] PivotGoalLabels = { "APPO · 중거리 (12–65°)", "APPO · 근거리 (12–30°)",
                                                 "APPO · 원래 목표", "기존 PPO · 원래 목표" };
     static readonly string[][] PhaseLabels = Array.ConvertAll(WorksiteJob.Stages, stage => BuildPhaseLabels(stage, false));
-    static readonly string[] FeePivotLabels = BuildPhaseLabels("pivot", true);
+    static readonly string[][] FeePhaseLabels = Array.ConvertAll(WorksiteJob.Stages, stage => BuildPhaseLabels(stage, true));
 
     static string[] BuildPhaseLabels(string stage, bool fee)
     {
@@ -22,7 +22,11 @@ public sealed class WorksitePpoPreview : EditorWindow
         var labels = new string[names.Length];
         for (int i = 0; i < labels.Length; i++)
         {
-            var name = names[i] == "heading_align" ? "방향 정렬 (±0.5° · 2초 유지)" : names[i];
+            var name = names[i] switch {
+                "heading_align" => "방향 정렬 (±0.5° · 2초 유지)",
+                "deposit" when fee => $"성토 (A 흙 {WorksiteStageEpisode.DumpFraction:0%} 전달 시 +1점)",
+                _ => names[i]
+            };
             labels[i] = WorksiteJob.StepId(stage, i + 1, fee) + "  " + name;
         }
         return labels;
@@ -32,13 +36,12 @@ public sealed class WorksitePpoPreview : EditorWindow
     const string RoundCount = "OperaSim.WorksitePreview.V3.RoundCount";
     const string PivotTrial = "OperaSim.WorksitePreview.V3.PivotTrial";
     const string PivotTrialYaw = "OperaSim.WorksitePreview.V3.PivotTrialYaw";
-    const string PendingMaterial = "OperaSim.WorksitePreview.V3.ManualMaterial";
     [SerializeField] int mode, phaseIndex;
     [SerializeField] int pivotGoalIndex;
     [SerializeField] bool simpleTurnTest;
     [SerializeField] bool fee;
     [SerializeField] int materialEpisode;
-    [SerializeField] WorksiteFeeSoil.ManualMaterial manualMaterial = new() { cohesionKpa = 20f, frictionDeg = 35f };
+    [SerializeField] WorksiteFeeSoil.ManualMaterial manualMaterial = WorksiteFeeSoil.ManualMaterial.PreviewDefaults;
     [SerializeField] string[] checkpoints = new string[5];
     [SerializeField] int seed = 42;
     [SerializeField] int previewRounds = 1;
@@ -46,7 +49,6 @@ public sealed class WorksitePpoPreview : EditorWindow
     [SerializeField] float manualPivotYaw = 35f;
     WorksitePpoWorker runner;
     ExcavationWorksite liveSite;
-    string[] profileNames, materialLabels;
     Vector2 scroll;
     [SerializeField] string error;
     string mapStatus;
@@ -99,7 +101,7 @@ public sealed class WorksitePpoPreview : EditorWindow
         {
             EditorGUILayout.LabelField($"FEE 수동 굴착 · 맵 시드 {liveSite.ActiveLayoutSeed}", EditorStyles.boldLabel);
             var soil = liveSite.Fee;
-            EditorGUILayout.LabelField($"현재 지반   {soil.ProfileName}   ·   c {soil.CohesionPa / 1000f:0.###} kPa   ·   φ {soil.FrictionDeg:0.##}°");
+            EditorGUILayout.LabelField($"현재 지반   γ {soil.UnitWeightKnM3:0.##} kN/m³   ·   c {soil.CohesionPa / 1000f:0.###} kPa   ·   φ {soil.FrictionDeg:0.##}°");
             EditorGUILayout.LabelField($"깊이 20 cm의 FEE 이론 수평 저항   {soil.HorizontalLimitN(.2f) / 1000f:0.##} kN");
             DrawManualSoil();
             if (GUILayout.Button(new GUIContent("현재 지반에 적용", "현재 굴착 상태와 굴삭기 자세에서 흙의 강도를 바꿉니다.")))
@@ -117,7 +119,7 @@ public sealed class WorksitePpoPreview : EditorWindow
             if (selected != mode) { mode = selected; phaseIndex = 0; }
             if (mode < WorksiteJob.Stages.Length)
             {
-                var phases = fee && Modes[mode] == "pivot" ? FeePivotLabels : PhaseLabels[mode];
+                var phases = (fee ? FeePhaseLabels : PhaseLabels)[mode];
                 if (phaseIndex < 0 || phaseIndex >= phases.Length) phaseIndex = 0;
                 phaseIndex = EditorGUILayout.Popup("시연할 보상 단계", phaseIndex, phases);
             }
@@ -165,6 +167,12 @@ public sealed class WorksitePpoPreview : EditorWindow
             EditorGUILayout.LabelField(runner.PreviewComplete ? "시연 완료" : "시연 회차",
                 $"{runner.PreviewRound} / {runner.PreviewRounds}   ·   맵 시드 {runner.PreviewSeed}");
             EditorGUILayout.LabelField("상태", runner.Status);
+            if (runner.PreviewStatistics is WorksitePreviewStatistics stats)
+            {
+                EditorGUILayout.LabelField("날 접촉 평균 반력 / 보상 / A 굴착량 / B 순성토량", EditorStyles.boldLabel);
+                EditorGUILayout.LabelField(stats.CurrentText);
+                EditorGUILayout.LabelField(stats.MeanText);
+            }
             if (runner.PreviewHeadingHoldSeconds is float heldSeconds)
                 EditorGUILayout.LabelField("방향 오차 ±0.5° 유지", $"{heldSeconds:F2} / 2.00 초");
             if (mode == 5 && runner.Running)
@@ -189,52 +197,18 @@ public sealed class WorksitePpoPreview : EditorWindow
 
     void DrawManualSoil()
     {
-        materialEpisode = Mathf.Max(0, EditorGUILayout.IntField("재료 에피소드 (0부터)", materialEpisode));
-        if (materialLabels == null)
-        {
-            try
-            {
-                string[] names = WorksiteFeeSoil.ManualProfileNames();
-                var labels = new string[names.Length + 2];
-                labels[0] = "시드로 선택";
-                for (int i = 0; i < names.Length; i++)
-                    labels[i + 1] = names[i] switch {
-                        "loose" => "느슨한 흙 (loose)", "firm" => "단단한 흙 (firm)", _ => names[i] };
-                labels[^1] = "직접 입력";
-                profileNames = names;
-                materialLabels = labels;
-            }
-            catch (Exception exception)
-            {
-                EditorGUILayout.HelpBox(exception.Message, MessageType.Error);
-                return;
-            }
-        }
-        int index = manualMaterial.custom ? materialLabels.Length - 1 :
-            Array.IndexOf(profileNames, manualMaterial.profile) + 1;
-        EditorGUILayout.LabelField("수동 지반");
-        int selected = GUILayout.SelectionGrid(index, materialLabels, 2);
-        if (selected != index)
-        {
-            manualMaterial.custom = selected == materialLabels.Length - 1;
-            manualMaterial.profile = selected == 0 || manualMaterial.custom ? null : profileNames[selected - 1];
-            if (manualMaterial.custom && liveSite && liveSite.CanEditManualSoil)
-            {
-                manualMaterial.cohesionKpa = liveSite.Fee.CohesionPa / 1000f;
-                manualMaterial.frictionDeg = liveSite.Fee.FrictionDeg;
-            }
-        }
-        if (manualMaterial.custom)
-        {
-            manualMaterial.cohesionKpa = EditorGUILayout.FloatField("점착력 c (kPa)", manualMaterial.cohesionKpa);
-            manualMaterial.frictionDeg = EditorGUILayout.FloatField("내부마찰각 φ (°)", manualMaterial.frictionDeg);
-        }
+        EditorGUILayout.LabelField("시연 지반", EditorStyles.boldLabel);
+        manualMaterial.unitWeightKnM3 = EditorGUILayout.FloatField("단위중량 (kN/m³)", manualMaterial.unitWeightKnM3);
+        manualMaterial.cohesionKpa = EditorGUILayout.FloatField("점착력 c (kPa)", manualMaterial.cohesionKpa);
+        manualMaterial.frictionDeg = EditorGUILayout.FloatField("내부마찰각 φ (°)", manualMaterial.frictionDeg);
+        materialEpisode = Mathf.Max(0, EditorGUILayout.IntField("날-흙 마찰각 δ 재료 회차", materialEpisode));
     }
 
     void ApplyLiveSoil(bool restart)
     {
         try
         {
+            manualMaterial.ValidatePreview();
             if (restart)
             {
                 liveSite.RestartManualSoil(manualMaterial, materialEpisode);
@@ -257,6 +231,7 @@ public sealed class WorksitePpoPreview : EditorWindow
     {
         try
         {
+            if (fee) manualMaterial.ValidatePreview();
             if (!mapOnly && (seconds <= 0 || !float.IsFinite(seconds))) throw new ArgumentException("양수인 제한 시간을 지정하세요.");
             for (int i = 0; i < checkpoints.Length; i++)
                 if (!mapOnly && Required(i) && !File.Exists(checkpoints[i]))
@@ -269,13 +244,12 @@ public sealed class WorksitePpoPreview : EditorWindow
             var settings = new WorksiteJob { stage = Modes[mode], policy = mode < 5 ? checkpoints[mode] : null,
                 drive = checkpoints[0], pivot = checkpoints[1], move = checkpoints[2], scoop = checkpoints[3],
                 dump = checkpoints[4], phase = mode < WorksiteJob.Stages.Length ? phaseIndex + 1 : 0,
-                seconds = seconds, timeScale = speed, seed = seed, evaluate = true, fee = fee, materialEpisode = materialEpisode };
+                seconds = seconds, timeScale = speed, seed = seed, evaluate = true, fee = fee,
+                materialEpisode = materialEpisode, previewMaterial = manualMaterial };
             if (!fee && !mapOnly && settings.stage == "pivot" && settings.phase >= 2)
                 settings.pivotGoal = PivotGoalSettings[pivotGoalIndex];
             settings.simpleTurnTest = !fee && !mapOnly && settings.stage == "pivot" && settings.phase == 2 && simpleTurnTest;
             SessionState.SetBool(MapOnly, mapOnly);
-            if (mapOnly && fee) SessionState.SetString(PendingMaterial, JsonUtility.ToJson(manualMaterial));
-            else SessionState.EraseString(PendingMaterial);
             if (!mapOnly) SessionState.SetInt(RoundCount, previewRounds);
             SessionState.SetBool(PivotTrial, pivotTrial);
             if (pivotTrial) SessionState.SetFloat(PivotTrialYaw, manualPivotYaw);
@@ -290,27 +264,22 @@ public sealed class WorksitePpoPreview : EditorWindow
     // Play Mode can focus the Game tab before the worksite has finished its Start callbacks.
     void OnEnable()
     {
+        if (!manualMaterial.custom) manualMaterial = WorksiteFeeSoil.ManualMaterial.PreviewDefaults;
+        else if (manualMaterial.unitWeightKnM3 == 0) manualMaterial.unitWeightKnM3 = WorksiteFeeSoil.ManualMaterial.PreviewDefaults.unitWeightKnM3;
         EditorApplication.update += LaunchPendingPreview;
         EditorApplication.playModeStateChanged += OnPlayModeChanged;
-        EditorApplication.projectChanged += InvalidateMaterials;
     }
 
     void OnDisable()
     {
         EditorApplication.update -= LaunchPendingPreview;
         EditorApplication.playModeStateChanged -= OnPlayModeChanged;
-        EditorApplication.projectChanged -= InvalidateMaterials;
     }
-
-    void InvalidateMaterials() => materialLabels = null;
 
     static void OnPlayModeChanged(PlayModeStateChange state)
     {
         if (state == PlayModeStateChange.ExitingPlayMode || state == PlayModeStateChange.EnteredEditMode)
-        {
             SessionState.EraseString(Pending);
-            SessionState.EraseString(PendingMaterial);
-        }
     }
 
     void LaunchPendingPreview()
@@ -327,9 +296,7 @@ public sealed class WorksitePpoPreview : EditorWindow
             if (SessionState.GetBool(MapOnly, false))
             {
                 site.SetFeeEnabled(job.fee, job.materialEpisode);
-                string selection = SessionState.GetString(PendingMaterial, "");
-                var material = selection.Length == 0 ? default : JsonUtility.FromJson<WorksiteFeeSoil.ManualMaterial>(selection);
-                site.BeginStage(job.seed, job.stage, job.phase, manual: true, manualMaterial: material);
+                site.BeginStage(job.seed, job.stage, job.phase, manual: true, manualMaterial: job.previewMaterial);
                 liveSite = site;
                 if (SessionState.GetBool(PivotTrial, false))
                     site.gameObject.AddComponent<PivotManualTrial>().RelativeGoal = SessionState.GetFloat(PivotTrialYaw, 35f);

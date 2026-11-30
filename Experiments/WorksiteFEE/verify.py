@@ -19,6 +19,7 @@ from Experiments.IsaacPivot.granular_bucket import from_bucket_local, inside_buc
 from Experiments.IsaacPivot.train import viewer_experience
 from .rig import apply_blade_force, read_instruments, setup_instruments, SoilBladeContact, state_tail
 from .fee_model import cutting_force_n, load_settings, reaction_components, sample_soil
+from .grain_support import GrainMassProperties
 
 
 RUNS = Path(__file__).resolve().parents[2] / "UserSettings/WorksiteFEE/verification"
@@ -172,8 +173,12 @@ def material_trial(world, settings, material, csv_path):
 def test_soils(world, seed, output, settings):
     records = []
     fixed_probes = []
+    clods = GrainMassProperties(world.scene["grains"]) if "unit_weight_kn_m3_range" in settings else None
     for p in settings["profiles"]:
         material = sample_soil(settings, seed, episode=0, profile=p["name"])
+        if clods is not None:
+            world.grain_mass = material.density_kg_m3 * 4 * np.pi * world.grain_radius**3 / 3
+            clods.set_lanes([0], [world.grain_mass])
         records.append(material_trial(world, settings, material, output / f"soil-{len(records)+1}.csv"))
         capacity = cutting_force_n(settings, material, .15) * reaction_components(
             settings, interface_friction_rad=material.interface_friction_rad)[0]

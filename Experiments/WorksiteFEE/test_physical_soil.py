@@ -1,12 +1,16 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from Experiments.IsaacPivot.soil_task_model import CELL_AREA
 from Experiments.IsaacPivot.granular_bucket import from_bucket_local
+from Experiments.IsaacPivot.test_move_task import FixedExpert
+from Experiments.IsaacPivot.test_soil_task import SoilTestWorld
 from .fee_model import load_settings, sample_mound_height
 from .physical_soil import PhysicalSoil
+from .preview_metrics import PreviewMetrics
 from .tasks import FeeSoil
 
 
@@ -98,6 +102,36 @@ class PhysicsLedgerTest(unittest.TestCase):
         self.assertAlmostEqual(s.net_fill_m3[0].item(), -.002, places=7)
         self.assertAlmostEqual(s.retained_a_in_b_m3[0].item(), 0., places=7)
 
+    def test_single_dump_step_rewards_net_delivery_and_one_terminal_bonus(self):
+        world = SoilTestWorld(2)
+        world.scene, world.grain_radius, world.device = self.world.scene, .10, "cpu"
+        world.settings, world.tail = {}, torch.zeros(2, 7)
+        expert = FixedExpert(6)
+        with self.assertRaisesRegex(ValueError, "4B-1"):
+            FeeSoil(world, 2, "cpu", 1, "unity", 42, stage="dump", phase=2, scoop_policy=expert)
+        task = FeeSoil(world, 2, "cpu", 1, "unity", 42, stage="dump", phase=1, scoop_policy=expert)
+        task.reset(2)
+        # Both lanes have 60 L of A material in the bucket. A prior 9 L deposit in B is excluded.
+        task.soil.payload_a_m3.fill_(.060)
+        task.soil.retained_a_in_b_m3.fill_(.009)
+        task._start_dump(torch.arange(2))
+        with patch.object(task.soil, "step"):
+            for net_delivery, expected_reward in ((.60, .60), (.40, -.20), (.69, .29)):
+                task.soil.retained_a_in_b_m3[:] = .009 + .060 * net_delivery
+                _, reward, done = task.step(task.brake)
+                self.assertFalse(done.any())
+                torch.testing.assert_close(reward, torch.full((2,), expected_reward))
+                torch.testing.assert_close(task.phase_score, torch.full((2,), net_delivery / .70))
+            task.soil.retained_a_in_b_m3[0] = .009 + .060 * .70
+            _, reward, done = task.step(task.brake)
+            self.assertEqual(done.tolist(), [True, False])
+            torch.testing.assert_close(reward, torch.tensor([1.01, 0.]))
+            _, reward, done = task.step(task.brake)
+            self.assertEqual(done.tolist(), [False, True])
+            self.assertEqual(task.success.tolist(), [True, False])
+            self.assertFalse(reward.any())
+            torch.testing.assert_close(task.reward_sum, torch.tensor([1.70, .69]))
+
     def test_blocked_soft_floor_one_bite_outside_a_and_no_harvesting_on_hold(self):
         world = self.world
         world.flat_cut_correction = True
@@ -136,6 +170,29 @@ class PhysicsLedgerTest(unittest.TestCase):
         self.assertAlmostEqual(self.soil._failed_floor[location].item(), .0015, places=7)
         self.soil._ledger(*location, torch.tensor([.001]), incoming_a=torch.tensor([0.]))
         self.assertEqual(self.soil._failed_floor[location].item(), 0.)
+
+    def test_preview_a_gross_cut_and_b_net_fill_weight_their_own_zone_overlap(self):
+        stats = self.world.preview_metrics = PreviewMetrics(2, "cpu")
+        soil = self.soil
+        lane = torch.tensor([0])
+        def cell(x, y):
+            return lane, (soil.positions-x).abs().argmin().reshape(1), (soil.positions-y).abs().argmin().reshape(1)
+        volume = torch.tensor([.01])
+        # Outside and inside ledger removals both create grains. Count only the part removed in A.
+        soil._ledger(*cell(-5., -5.), -volume, cut=volume)
+        soil._ledger(*cell(3.55, 0.), -volume, cut=volume)
+        soil._ledger(*cell(3.55, 0.), volume, incoming_a=torch.zeros_like(volume))
+        soil._ledger(*cell(3.55, 0.), -.4*volume, cut=.4*volume)
+        # A's lower x edge is at 2.10. Cell [2.00, 2.25] overlaps by 60%.
+        soil._ledger(*cell(2.125, 0.), -volume, cut=volume)
+        # B has the same lower y edge. Credit all deposited origins and debit removal.
+        soil._ledger(*cell(0., 3.55), volume, incoming_a=torch.zeros_like(volume))
+        soil._ledger(*cell(0., 3.55), -.3*volume, cut=.3*volume)
+        soil._ledger(*cell(0., 2.125), volume, incoming_a=volume*.2)
+        task = SimpleNamespace(soil=soil, reward_sum=torch.zeros(2))
+        stats.finish(lane, task)
+        self.assertAlmostEqual(stats.summary()["mean_cut_a_l"], 20., places=4)
+        self.assertAlmostEqual(stats.summary()["mean_fill_b_l"], 13., places=4)
 
     def test_only_supported_resting_loose_clods_merge_on_a_mound(self):
         self.world.flat_cut_correction = True

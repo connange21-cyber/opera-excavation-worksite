@@ -117,7 +117,7 @@ def make_task(world, args, run_dir=None):
 
 
 @torch.no_grad()
-def preview(world, args):
+def preview(world, args, *, result=None):
     """Use the same greedy actor rule as Unity's preview, with fixed policy weights."""
     policy = read_expert(args.stage, args.preview, args.device, fee=getattr(args, "fee", False))
     task = make_task(world, args)
@@ -125,9 +125,18 @@ def preview(world, args):
     unstarted = args.episodes - count
     obs = task.reset(count)
     completed = successes = 0
+    stats = getattr(world, "preview_metrics", None)
+    panel = getattr(world, "load_panel", None) if stats is not None else None
+    if panel is not None:
+        stats.update_panel(panel, args.episodes, task, torch.zeros_like(task.active))
+    next_panel_update = 0.
     last_option = None
     label = f"{args.step} simple turn" if args.simple_turn_test else args.step
     print(f"Isaac preview {label} | {args.preview} | {args.episodes} episodes", flush=True)
+    if getattr(args, "preview_soil", None) is not None:
+        unit_weight, cohesion, friction = args.preview_soil
+        print(f"Fixed preview soil | unit weight {unit_weight:g} kN/m³ | cohesion {cohesion:g} kPa "
+              f"| friction angle {friction:g} deg", flush=True)
     while completed < args.episodes:
         valid = getattr(task, "learning_mask", task.active)[:, None]
         inputs = torch.where(valid, obs, 0.0)
@@ -168,14 +177,31 @@ def preview(world, args):
                 elif args.stage in ("scoop", "dump"):
                     code, cut, load, delivered = extra
                     end = task.end_names[int(code)]
-                    detail = f" | A cut {1000*cut:.1f} L | A in bucket {1000*load:.1f} L | A in B {1000*delivered:.1f} L"
+                    detail = f" | A net cut {1000*cut:.1f} L | A in bucket {1000*load:.1f} L | A in B {1000*delivered:.1f} L"
                 print(f"preview {completed}/{args.episodes} | {end} | reward {reward:+.3f} | {elapsed:.2f}s{detail}",
                       flush=True)
+            if stats is not None:
+                stats.finish(finished, task)
+                means = stats.summary()
+                force = means["mean_blade_reaction_n"]
+                force_label = f"{force:,.1f} N" if force is not None else "-- N"
+                print(f"Preview means ({completed}/{args.episodes}) | blade reaction during soil contact {force_label} "
+                      f"({means['blade_contact_seconds']:.2f} s contact) | reward {means['mean_episode_reward']:+.3f} | "
+                      f"A gross cut {means['mean_cut_a_l']:,.2f} L | B net fill {means['mean_fill_b_l']:+,.2f} L",
+                      flush=True)
+        if panel is not None and (finished.numel() or perf_counter() >= next_panel_update):
+            stats.update_panel(panel, args.episodes, task, done)
+            next_panel_update = perf_counter() + .1
+            if completed == args.episodes:
+                world.sim.render()
+        if finished.numel():
             restarting = min(unstarted, finished.numel())
             if restarting:
                 obs = task.reset_lanes(finished[:restarting])
                 unstarted -= restarting
     print(f"preview {args.step} | successes {successes}/{completed}", flush=True)
+    if stats is not None and result is not None:
+        result.update(stats.summary())
     return completed, successes
 
 
@@ -261,6 +287,11 @@ def train(world, args, *, mastery=None):
                                                                "max(initial_abs_error, tolerance_deg)",
                                                progress_scale=1.0, undefined_bearing="skip and keep last valid error",
                                                success_reward=1.0, required_hold_s=FEE_HEADING_HOLD_SECONDS)
+        if args.stage == "dump":
+            from .soil_task import DUMP_SUCCESS_FRACTION
+            cfg["dump_rules"] = dict(progress_reward="change in fraction of handoff A load retained in B",
+                                     success_fraction=DUMP_SUCCESS_FRACTION,
+                                     success_reward=task.dump_success_bonuses[task.phase])
     (out / "settings.json").write_text(json.dumps(cfg, indent=2, default=str), encoding="utf-8")
     label = f"{args.step} simple turn" if args.simple_turn_test else args.step
     print(
@@ -298,6 +329,7 @@ def train(world, args, *, mastery=None):
             ) + extra_columns + (("material_seed", "material_episode", "soil_profile", "cohesion_pa", "phi_deg", "delta_rad",
                                   "peak_abs_boom_nm", "peak_abs_arm_nm", "peak_abs_bucket_nm", "peak_abs_swing_nm",
                                   "peak_blade_force_n", "yield_ticks", "grains_released") if fee else ()) + mound_columns
+            + (("unit_weight_kn_m3",) if fee else ())
         )
         handle.flush()
         obs = task.reset(initial_count)
@@ -359,6 +391,7 @@ def train(world, args, *, mastery=None):
                                       material.cohesion_pa, material.friction_deg, material.interface_friction_rad))
                         loads = loads_by_lane[lane]
                         extra.extend((*loads[:5], int(loads[5]), int(loads[6]), *loads[7:]))
+                        extra.append(material.density_kg_m3 * world.settings["gravity_m_s2"] / 1000.)
                     writer.writerow((completed, reward_sum, int(success), reason, initial, error,
                                      turn, elapsed, updates, *extra))
                 handle.flush()
@@ -447,11 +480,15 @@ def arguments(argv=None):
     parser.add_argument("--time-scale", type=float, help="Target simulated seconds per wall second (fixed physics step)")
     parser.add_argument("--envs", type=int, default=2)
     parser.add_argument("--episodes", type=int, default=1000, help="Additional episodes (per-stage cap with --auto-advance)")
-    parser.add_argument("--step", choices=STEPS, help="Unity Worksite phase (default FEE 2-1, legacy 2-2)")
+    parser.add_argument("--step", choices=STEPS,
+                        help="Worksite phase (default FEE 2-1, legacy 2-2). FEE dump uses 4B-1.")
     parser.add_argument("--fee", action="store_true", help="Use the FEE soil, 165-input sensors and track turns.")
     parser.add_argument("--auto-advance", action="store_true",
                         help="Train FEE scoop phases through 4A-5, advancing at 96 full-score successes in the last 100.")
     parser.add_argument("--fee-settings", type=Path, help="Explicit FEE JSON settings or soil override")
+    parser.add_argument("--preview-soil", nargs=3, type=float,
+                        metavar=("UNIT_WEIGHT_KN_M3", "COHESION_KPA", "FRICTION_DEG"),
+                        help="Hold these three soil properties fixed throughout FEE excavation playback")
     parser.add_argument("--grains", type=int, default=32, help="Physical grain slots per digging environment")
     parser.add_argument("--receipt", type=Path, help="Write completed run information for an enclosing notebook.")
     parser.add_argument("--simple-turn-test", action="store_true",
@@ -480,6 +517,8 @@ def arguments(argv=None):
         args.step = "2-1" if args.fee else "2-2"
     if args.fee and args.step in ("2-2", "2-3"):
         parser.error("FEE pivot uses a single step: --step 2-1 (heading_align).")
+    if args.fee and args.step == "4B-2":
+        parser.error("FEE dump uses --step 4B-1. Existing FEE dump policies can be used with this step.")
     if args.receipt and args.receipt.exists():
         parser.error(f"Receipt already exists: {args.receipt}")
     if args.fee_settings and not args.fee:
@@ -487,6 +526,16 @@ def arguments(argv=None):
     if args.fee and args.step.startswith("4") and args.grains < 18:
         parser.error("A 75 L bucket needs at least 18 grain slots at r=0.1 m")
     args.stage, args.phase, _ = STEPS[args.step]
+    soil_preview = args.fee and args.preview is not None and args.stage in ("scoop", "dump")
+    if args.preview_soil is not None and not soil_preview:
+        parser.error("--preview-soil is only available with --fee --preview in stages 4A and 4B")
+    if soil_preview:
+        if args.preview_soil is None:
+            args.preview_soil = (19., 30., 30.)
+        unit_weight, cohesion, friction = args.preview_soil
+        if not (all(math.isfinite(v) for v in args.preview_soil)
+                and unit_weight > 0 and cohesion >= 0 and 0 <= friction < 90):
+            parser.error("Preview soil needs finite unit weight > 0 kN/m³, cohesion >= 0 kPa and friction in [0, 90) degrees")
     if args.auto_advance and (not args.fee or args.stage != "scoop" or args.preview):
         parser.error("--auto-advance requires FEE 4A-1 through 4A-5 in training mode")
     if args.simple_turn_test and args.step != "2-2":
@@ -616,8 +665,9 @@ def main():
             else:
                 world = IsaacPivotWorld(args.envs, device=args.device, viewer=args.viewer, time_scale=args.time_scale)
             if args.preview:
-                completed, successes = preview(world, args)
-                receipt = dict(mode="preview", completed=completed, successes=successes)
+                receipt = dict(mode="preview")
+                completed, successes = preview(world, args, result=receipt)
+                receipt.update(completed=completed, successes=successes)
             elif args.auto_advance:
                 receipt = train_curriculum(world, args)
             else:

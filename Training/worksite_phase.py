@@ -10,6 +10,7 @@ WORKSITE_VERSION = 3
 EVALUATION_EPISODES = 100
 EVALUATION_RULE = "worksite-mean95-and-success95-of100-v1"
 PIVOT_EVALUATION_RULE = "worksite-mean95-and-success95-of100-pivot-rear-v2"
+SCOOP_HOLD_RULE = "retained-a-volume-2s-v1"
 STAGES = ("drive", "pivot", "move", "scoop", "dump")
 STEP_GROUP = dict(zip(STAGES, ("1", "2", "3", "4A", "4B")))
 FINAL_PHASE = dict(zip(STAGES, (2, 3, 1, 5, 2)))
@@ -28,6 +29,8 @@ def passed_checkpoint(project, stage, phase):
         if (info.get("worksiteVersion") != WORKSITE_VERSION or info.get("evaluationRule") != rule
                 or info.get("stage") != stage
                 or len(passed) < phase or passed[phase - 1] != number):
+            continue
+        if stage == "scoop" and phase == 5 and info.get("scoopHoldRule") != SCOOP_HOLD_RULE:
             continue
         policy = history.with_name("policy.bin")
         if policy.is_file() and history.with_name("episodes.csv").is_file():
@@ -102,6 +105,8 @@ def prepare_phase(project, stage, phase, *, episodes, resume_from=None, drive=No
         if value == "passed":
             # A resumed manager keeps its frozen children only for a matching evaluation rule.
             inherited = source_manifest.get(child) if source_manifest.get("evaluationRule") == EVALUATION_RULE else None
+            if child == "scoop" and source_manifest.get("scoopHoldRule") != SCOOP_HOLD_RULE:
+                inherited = None
             value = inherited or passed_checkpoint(project, child, FINAL_PHASE[child])
         if value is None:
             raise ValueError(f"{child.upper()}에 'passed' 또는 해당 정책 파일 경로를 지정하세요.")
@@ -117,13 +122,17 @@ def prepare_phase(project, stage, phase, *, episodes, resume_from=None, drive=No
 def train_phase(command):
     """Stream the launcher's exact CSV and checkpoint paths into the notebook output."""
     launcher = Path(command[command.index("-File") + 1])
+    run_dir = None
     with subprocess.Popen(command, cwd=launcher.parent, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, encoding="utf-8", errors="replace") as process:
         try:
             for line in process.stdout:
                 print(line, end="", flush=True)
+                if line.startswith("WORKSITE RUN "):
+                    run_dir = Path(line[len("WORKSITE RUN "):].strip())
             if process.wait():
                 raise RuntimeError("위에 출력된 Unity 로그에서 오류를 확인하세요.")
         except KeyboardInterrupt:
             subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
             raise
+    return run_dir

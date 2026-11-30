@@ -18,6 +18,9 @@ public sealed class ExcavationWorksite : MonoBehaviour
     [SerializeField] bool feeEnabled;
     public bool FeeEnabled => feeEnabled;
     public WorksiteFeeSoil Fee => Map ? Map.Soil.Fee : null;
+    internal WorksitePpoWorker PreviewWorker { get; set; }
+    internal double ExcavatedAtALitres => Map.VirtualGoal ? 0 : Map.Soil.TrainingInsideCutM3 * 1000d;
+    internal double NetFillAtBLitres => Map.VirtualGoal ? 0 : Map.Soil.TerrainFillVolume * 1000d;
     int feeEpisode;
     string feeSettingsJson;
     string manualStage;
@@ -77,7 +80,7 @@ public sealed class ExcavationWorksite : MonoBehaviour
     // Start a new physical episode; called exactly once, never between two skills of the same episode.
     public void BeginStage(int seed, string stage, int phase, bool manual = false,
         WorksiteFeeSoil.ManualMaterial manualMaterial = default) =>
-        StartStage(seed, stage, phase, manual, manual ? manualMaterial : default, feeEpisode);
+        StartStage(seed, stage, phase, manual, manualMaterial, feeEpisode);
 
     void StartStage(int seed, string stage, int phase, bool manual, WorksiteFeeSoil.ManualMaterial material, int materialEpisode)
     {
@@ -117,7 +120,8 @@ public sealed class ExcavationWorksite : MonoBehaviour
             throw new InvalidOperationException("Check mobile rig, Travel Target and bucket volume in the worksite scene.");
         ActiveLayoutSeed = layoutSeed != 0 ? layoutSeed : Guid.NewGuid().GetHashCode();
         Map.ResetTrialLayout(ActiveLayoutSeed);
-        Map.Soil.Fee = feeEnabled ? new WorksiteFeeSoil(Map, ActiveLayoutSeed, feeEpisode, feeSettingsJson) : null;
+        Map.Soil.Fee = feeEnabled ? new WorksiteFeeSoil(Map, ActiveLayoutSeed, feeEpisode, feeSettingsJson,
+            WorksiteFeeSoil.ManualMaterial.PreviewDefaults) : null;
         BindManualBucketLoad(keyboardControl);
         ResetObservationBaseline();
         // The first travel observation refers to this layout's cut zone. The marker can be moved later.
@@ -336,6 +340,12 @@ public sealed class ExcavationWorksite : MonoBehaviour
         GUILayout.BeginArea(new Rect(12, 12, Mathf.Min(455f, Screen.width - 24f), Screen.height - 24f));
         GUILayout.BeginVertical(GUI.skin.box, GUILayout.ExpandHeight(false));
         GUILayout.Label($"버킷 {payloadLitres:F1} L    남은 절토 {cutLitres:F0} L    남은 성토 {fillLitres:F0} L");
+        if (PreviewWorker && PreviewWorker.PreviewStatistics is WorksitePreviewStatistics stats)
+        {
+            GUILayout.Label("시연  ·  날 접촉 평균 반력 / 보상 / A 굴착량 / B 순성토량");
+            GUILayout.Label(stats.CurrentText);
+            GUILayout.Label(stats.MeanText);
+        }
         if (CanEditManualSoil)
             GUILayout.Label($"누적 굴착량    A 안 {Map.Soil.TrainingInsideCutM3 * 1000:F1} L    A 밖 {Map.Soil.TrainingOutsideCutM3 * 1000:F1} L");
         if (keyboardControl)
@@ -352,7 +362,7 @@ public sealed class ExcavationWorksite : MonoBehaviour
         }
         if (Map.Soil.Fee is WorksiteFeeSoil f)
         {
-            GUILayout.Label($"FEE {f.ProfileName}   c {f.CohesionPa / 1000f:F2} kPa   φ {f.FrictionDeg:F1}°   δ {f.InterfaceFrictionRad:F3} rad");
+            GUILayout.Label($"FEE {f.ProfileName}   γ {f.UnitWeightKnM3:F2} kN/m³   c {f.CohesionPa / 1000f:F2} kPa   φ {f.FrictionDeg:F1}°   δ {f.InterfaceFrictionRad:F3} rad");
             GUILayout.Label($"날 접촉 실측 {f.MeasuredForce.magnitude:F0} N   추가 전단 모델 {f.AddedShearN:F0} N");
             if (!Map.VirtualGoal)
             {
