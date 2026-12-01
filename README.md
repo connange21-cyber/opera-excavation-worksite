@@ -1,20 +1,22 @@
-# OperaSim 굴착 작업장 · ver5
+# OperaSim 굴착 작업장 · ver5 FEE 파괴각 실험
 
 Isaac Lab에서 ZX120 굴삭기의 주행·회전·굴착·성토 정책을 GPU 병렬 PPO로 학습하고, 같은 `policy.bin`을 Unity 작업장에서 재생하는 프로젝트입니다. 현재 학습 진입점은 [WorksiteFEE의 1~5번 노트북](Training/WorksiteFEE/README.md)입니다.
 
 | 확인할 내용 | 문서 |
 |---|---|
-| 단계마다 어떤 행동에 가점·감점이 있고 언제 끝나는가 | [11개 세부 단계의 보상식과 성공 판정](Training/WorksiteFEE/REWARDS.md) |
+| 현재 차량 질량과 구동 토크 한도는 얼마이며 어떤 흙에서 얼마의 절삭력이 필요한가 | [차량 제원·구동 토크·FEE 공식과 변수·검증 결과](Training/WorksiteFEE/VEHICLE-AND-FEE.ko.md) |
+| 단계마다 어떤 행동에 가점·감점이 있고 언제 끝나는가 | [10개 세부 단계의 보상식과 성공 판정](Training/WorksiteFEE/REWARDS.md) |
 | 정책이 무엇을 보고 어떤 행동을 선택하며 언제 갱신되는가 | [PPO 학습, 관측 165개, 행동 번호와 체크포인트](Training/WorksiteFEE/POLICY.md) |
 | 날이 흙을 밀면 언제 지반이 파괴되고 반력은 어떻게 구하는가 | [FEE 절삭 저항, 접촉 반력, 관절 토크와 단위](Training/WorksiteFEE/SOIL-PHYSICS.md) |
 | 학습된 정책을 바로 돌려 보거나 다른 단계에서 재사용하려면 | [시연용 체크포인트 3개와 사용법](Training/WorksiteFEE/Examples/README.md) |
+| Isaac에서 배운 굴착 정책을 Unity 물리로 추가 학습하려면 | [Unity FEE 4A-5 이어학습 노트북](Training/WorksiteFEE/4/Unity_FEE_4A-5_이어학습.ipynb) |
 
 ## 다른 Windows PC에서 실행하기
 
-1. GitHub에서 `ver5` 브랜치를 받습니다. PowerShell에서 아래 명령을 실행하면 해당 버전의 프로젝트 폴더가 생깁니다.
+1. PowerShell에서 아래 명령으로 이번 실험 브랜치를 받습니다.
 
    ```powershell
-   git clone --branch ver5 --single-branch https://github.com/connange21-cyber/opera-excavation-worksite.git
+   git clone --branch ver5-fee-vt611 --single-branch https://github.com/connange21-cyber/opera-excavation-worksite.git
    cd opera-excavation-worksite
    ```
 

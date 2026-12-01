@@ -69,9 +69,11 @@ class ScriptedScoopTask:
 
 
 def scripted_world(count, outcome):
-    material = SimpleNamespace(profile="test", cohesion_pa=0., friction_deg=0.)
+    material = SimpleNamespace(profile="test", cohesion_pa=0., friction_deg=0.,
+                               interface_friction_rad=.27, density_kg_m3=1800.)
     return SimpleNamespace(
-        outcome=outcome, grain_count=32, settings={}, materials=[material] * count, next_material_episode=0,
+        outcome=outcome, grain_count=32, settings={"gravity_m_s2": 9.81},
+        materials=[material] * count, next_material_episode=0,
         material_episodes=[0] * count, peak_torque_nm=torch.zeros(count, 4),
         peak_blade_n=torch.zeros(count), yield_ticks=torch.zeros(count),
     )
@@ -141,6 +143,8 @@ class ScoopCurriculumTest(unittest.TestCase):
                 rows = list(csv.DictReader(stream))
             end = resumed_at + stage["episodes_added"]
             self.assertEqual([int(row["episode"]) for row in rows], list(range(resumed_at + 1, end + 1)))
+            self.assertTrue(all(float(row["delta_rad"]) == .27 for row in rows))
+            self.assertTrue(all(abs(float(row["unit_weight_kn_m3"]) - 17.658) < 1e-5 for row in rows))
             self.assertEqual(stage["threshold_episode"], end)
             self.assertEqual(load_unity(folder / "policy.bin", source_policy), end)
             expected_weights = weights(source_policy)

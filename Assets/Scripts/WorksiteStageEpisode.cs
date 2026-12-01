@@ -31,11 +31,17 @@ public sealed partial class WorksiteStageEpisode
     public string CombinedSkill { get; private set; } = "move";
 
     public WorksiteStageEpisode(ExcavationWorksite site, string stage, int seed, float seconds, int phase = 0,
-                                string pivotGoal = null, bool simpleTurnTest = false)
+                                string pivotGoal = null, bool simpleTurnTest = false,
+                                WorksiteFeeSoil.ManualMaterial previewMaterial = default)
     {
         this.site = site ? site : throw new ArgumentNullException(nameof(site));
         if (!(seconds > 0) || !float.IsFinite(seconds)) throw new ArgumentOutOfRangeException(nameof(seconds));
-        if (stage != "combined")
+        if (stage == "final")
+        {
+            this.phase = 1;
+            PhaseName = "move_and_earthwork";
+        }
+        else if (stage != "combined")
         {
             var names = WorksiteJob.PhaseNames(stage, site.FeeEnabled);
             // Older/manual preview settings omit phase and demonstrate the complete skill.
@@ -52,8 +58,16 @@ public sealed partial class WorksiteStageEpisode
             throw new ArgumentException("The simple turn test applies only to pivot phase 2.", nameof(simpleTurnTest));
         this.simpleTurnTest = simpleTurnTest;
         duration = seconds;
-        NeedsScoop = stage == "dump";
-        site.BeginStage(seed, stage, this.phase);
+        NeedsScoop = stage == "dump" || stage == "final";
+        site.BeginStage(seed, stage, this.phase, manualMaterial: previewMaterial);
+        if (site.Fee is WorksiteFeeSoil soil)
+        {
+            metrics.unit_weight_kn_m3 = soil.UnitWeightKnM3;
+            metrics.density_kg_m3 = soil.DensityKgM3;
+            metrics.cohesion_pa = soil.CohesionPa;
+            metrics.phi_deg = soil.FrictionDeg;
+            metrics.delta_rad = (float)soil.InterfaceFrictionRad;
+        }
     }
 
     // Stage 5 hands the same soil, vehicle and 158 observations to the next frozen skill.
@@ -118,6 +132,7 @@ public sealed partial class WorksiteStageEpisode
             else initialAim = bestAim = previousAim = BucketAim();
             minimumLoadedTipY = float.PositiveInfinity;
             initialCut = (float)Map.Soil.TerrainCutVolume;
+            if (stage == "final") BeginFinal();
             return 0f;
         }
 
@@ -142,14 +157,14 @@ public sealed partial class WorksiteStageEpisode
             metrics.pivot_side_tilt_penalty += pivotPenalty;
         }
         var pos = Rig.Chassis.position - Map.transform.position;
-        if (!float.IsFinite(pos.sqrMagnitude) || Mathf.Abs(pos.x) > 14f || Mathf.Abs(pos.z) > 14f ||
+        if (!float.IsFinite(pos.sqrMagnitude) || Mathf.Abs(pos.x) > Map.PlayableHalfWidth || Mathf.Abs(pos.z) > Map.PlayableHalfWidth ||
             pos.y < -1f || Rig.Chassis.transform.up.y < .60f)
         {
             End = wasSetup ? "setup_unstable" : "unstable";
             metrics.phase_score = 0f;
             metrics.heading_hold_s = 0f;
             Apply(StraightDriveTraining.Brake, BucketPivotArea.Hold);
-            return -pivotPenalty;
+            return -pivotPenalty - (stage == "final" ? 1f : 0f);
         }
         float reward;
         switch (stage)
@@ -166,13 +181,14 @@ public sealed partial class WorksiteStageEpisode
                 metrics.cut_m3 = (float)Map.Soil.TerrainCutVolume - initialCut;
                 metrics.deposited_a_m3 = (float)Map.Soil.TrainingRetainedCutSourceM3;
                 if (stage == "combined") reward = 0f;
+                else if (stage == "final") reward = FinalReward(dt, payload, actionBoundary);
                 else if (stage == "scoop" || NeedsScoop) reward = ScoopReward(dt, payload, actionBoundary);
                 else reward = DumpReward();
                 break;
         }
         if (!Done && elapsed + .0001f >= duration) End = NeedsScoop ? "setup_timeout" : "timeout";
         if (Done) Apply(StraightDriveTraining.Brake, BucketPivotArea.Hold);
-        return wasSetup ? 0f : reward;
+        return wasSetup && stage != "final" ? 0f : reward;
     }
 
     // 1-2와 3-1은 동일한 실제 정차 판정을 쓴다.

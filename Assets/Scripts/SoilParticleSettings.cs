@@ -27,7 +27,8 @@ public class RockObjectDetector : MonoBehaviour
     internal bool exteriorSpawn;
     internal bool TrainingCarried { get; private set; }
     internal bool WasInTrainingPayload { get; set; }
-    // Nominal particle volume attributable to the A footprint of its excavation patch.
+    public double VolumeM3 { get; internal set; }
+    // Material originally removed from the A footprint, including re-excavated deposits.
     internal double CutZoneSourceM3 { get; set; }
 
 
@@ -103,7 +104,7 @@ public class RockObjectDetector : MonoBehaviour
 /// <summary>
 /// 掘削時の地形変形パラメータの設定
 /// </summary>
-public class SoilParticleSettings : MonoBehaviour
+public partial class SoilParticleSettings : MonoBehaviour
 {
     public static SoilParticleSettings instance = null;
 
@@ -186,7 +187,8 @@ public class SoilParticleSettings : MonoBehaviour
     // Remember material origin even when a deposit is cut a second time or was dropped outside B.
     private readonly Dictionary<Vector2Int, List<(double bottom, double top, double source, bool carried)>> depositedLayers = new();
     private bool trainingTerrainDirty;
-    private int depositedParticles;
+    private double depositedM3;
+    private double feeDepositRoundingM3;
     public bool TrainingActive => trainingTerrain != null;
     internal WorksiteFeeSoil Fee { get; set; }
     // Signed m³ relative to the initial heightmap. Positive means progress in that box.
@@ -204,11 +206,12 @@ public class SoilParticleSettings : MonoBehaviour
             throw new ArgumentException("The destination must fit the complete soil grid.");
         (cut ? cutBox : fillBox).WriteGrid(trainingTerrain, originalHeights, side, values, offset);
     }
-    public float TrainingDepositedVolume => depositedParticles * particle_volume;
+    public float TrainingDepositedVolume => (float)depositedM3;
     public int TrainingNetDugCount => Mathf.Max(0, TrainingDugCount - returnedToDigCount);
     private int returnedToDigCount;
     public float TrainingParticleVolume => particle_volume;
     public int TrainingDugCount { get; private set; }
+    public double TrainingEmittedM3 { get; private set; }
     public double TrainingInsideCutM3 { get; private set; }
     public double TrainingOutsideCutM3 { get; private set; }
     public double TrainingRetainedDumpM3 { get; private set; }
@@ -411,23 +414,27 @@ public class SoilParticleSettings : MonoBehaviour
         fillBox.Reset();
         BeginTrainingRewardMeasurement();
         trainingTerrainDirty = false;
-        TrainingDugCount = depositedParticles = returnedToDigCount = 0;
+        TrainingDugCount = returnedToDigCount = 0;
+        depositedM3 = 0;
+        feeDepositRoundingM3 = 0;
+        wedgeColumns.Clear();
+        lastFeeGrain = null;
         timeElapsed = 0f;
         last_created_time = Time.timeAsDouble;
     }
 
     public float TrainingBucketLoad(Bounds worldBucketBounds)
     {
-        int count = 0;
+        double volume = 0;
         foreach (var rock in rocks)
-            if (worldBucketBounds.Contains(rock.transform.position)) count++;
-        return count * particle_volume;
+            if (worldBucketBounds.Contains(rock.transform.position)) volume += rock.GetComponent<RockObjectDetector>().VolumeM3;
+        return (float)volume;
     }
 
     public void BeginTrainingRewardMeasurement()
     {
         depositedLayers.Clear();
-        TrainingInsideCutM3 = TrainingOutsideCutM3 = TrainingRetainedDumpM3 = TrainingRetainedCutSourceM3 = 0;
+        TrainingEmittedM3 = TrainingInsideCutM3 = TrainingOutsideCutM3 = TrainingRetainedDumpM3 = TrainingRetainedCutSourceM3 = 0;
         foreach (var rock in rocks)
         {
             var detector = rock.GetComponent<RockObjectDetector>();
@@ -460,7 +467,7 @@ public class SoilParticleSettings : MonoBehaviour
 
     public float TrainingPayloadM3(out double cutZoneLoadM3)
     {
-        int count = 0;
+        double volume = 0;
         cutZoneLoadM3 = 0;
         foreach (var rock in rocks)
         {
@@ -468,9 +475,9 @@ public class SoilParticleSettings : MonoBehaviour
             var detector = rock.GetComponent<RockObjectDetector>();
             if (detector.exteriorSpawn) continue;
             cutZoneLoadM3 += detector.CutZoneSourceM3;
-            count++;
+            volume += detector.VolumeM3;
         }
-        return count * particle_volume;
+        return (float)volume;
     }
 
     private void Awake()
@@ -551,12 +558,13 @@ public class SoilParticleSettings : MonoBehaviour
         buckets.Remove(bucket);
     }
 
-    private RockObjectDetector CreateRock(Vector3 point, BucketRocks bucket, Collider exteriorBucket)
+    private RockObjectDetector CreateRock(Vector3 point, BucketRocks bucket, Collider exteriorBucket, double volume)
     {
         var rock = Instantiate(rockPrefab, TrainingActive ? transform : null);
         rock.transform.position = point;
         var detector = rock.AddComponent<RockObjectDetector>();
-        if (Fee != null) rock.GetComponent<Rigidbody>().mass = Fee.DensityKgM3 * particle_volume;
+        detector.VolumeM3 = volume;
+        if (Fee != null) SetFeeGrainVolume(detector, volume);
         detector.manager = this;
         detector.terrainObjectName = terrainObjectName;
         detector.trainingSpawn = point;
@@ -580,8 +588,11 @@ public class SoilParticleSettings : MonoBehaviour
         if (!enable || bucket == null)
             return;
 
-        Fee?.ReadContact(other, bucket);
-        if (Fee != null && !Fee.CanEmit) return;
+        if (Fee != null)
+        {
+            Fee.ReadContact(other, bucket);
+            return;
+        }
 
         if (TrainingActive ? other.gameObject != gameObject : other.gameObject.name != terrainObjectName)
             return;
@@ -592,7 +603,6 @@ public class SoilParticleSettings : MonoBehaviour
             for (int i = 0; i < other.contactCount; i++)
             {
                 var contact = other.GetContact(i);
-                if (Fee != null && !bucket.IsLoadingPoint(contact.point)) continue;
                 if (!bucket.IsCuttingPoint(contact.point)) continue;
                 var terrainPoint = contact.point;
                 Collider exteriorBucket = null;
@@ -603,8 +613,7 @@ public class SoilParticleSettings : MonoBehaviour
                     if (!TryGetExteriorSpawnPoint(contact, bucket.cuttingFrame, out rockSpawnPoint)) continue;
                 }
                 else rockSpawnPoint = GetBucketInteriorSpawnPoint(terrainPoint, bucket.transform.position, contact.normal);
-                // Debit the same contact footprint at which FEE accounted for the failed slice.
-                if (!TryExcavate(Fee?.CutSurfacePoint ?? terrainPoint, rockSpawnPoint, bucket, exteriorBucket)) continue;
+                if (!TryExcavate(terrainPoint, rockSpawnPoint, bucket, exteriorBucket)) continue;
                 last_created_time = now;
                 break;
             }
@@ -678,10 +687,10 @@ public class SoilParticleSettings : MonoBehaviour
             if (!ChangeTrainingPatch(terrainPoint, -particle_volume, false, out _, out cutZoneFraction))
                 return false;
             TrainingDugCount++;
+            TrainingEmittedM3 += particle_volume;
         }
         else ModifyTerrain(terrainPoint, -particle_volume);
-        CreateRock(spawnPoint, bucket, exteriorBucket).CutZoneSourceM3 = particle_volume * cutZoneFraction;
-        Fee?.Emitted();
+        CreateRock(spawnPoint, bucket, exteriorBucket, particle_volume).CutZoneSourceM3 = particle_volume * cutZoneFraction;
         return true;
     }
 
@@ -711,7 +720,11 @@ public class SoilParticleSettings : MonoBehaviour
         inFill = InsideXZ(trainingFill);
 
         float[,] before = trainingTerrain.GetHeights(x - 1, z - 1, 3, 3);
-        float delta = volume / (9f * spacing.x * spacing.z * spacing.y);
+        double volumePerNormalizedHeight = (double)spacing.x * spacing.z * spacing.y;
+        bool feeDeposit = Fee != null && volume > 0;
+        double requested = feeDeposit ? volume + feeDepositRoundingM3 : volume;
+        if (feeDeposit && requested <= 0) return false;
+        float delta = (float)(requested / (9 * volumePerNormalizedHeight));
         for (int row = 0; row < 3; row++)
         for (int col = 0; col < 3; col++)
         {
@@ -725,6 +738,31 @@ public class SoilParticleSettings : MonoBehaviour
             // Read Unity's stored heights. This counts fractional cells at the A/B edges and
             // actual removed material, even when a particle's spawn point is offset from the cut.
             float[,] after = trainingTerrain.GetHeights(x - 1, z - 1, 3, 3);
+            if (feeDeposit)
+            {
+                // Rounding nine identical increments independently can erase a small
+                // fragment (or add several height units). Correct the center from actual
+                // readback and carry at most the remaining quantization into the next deposit.
+                double StoredGain()
+                {
+                    double gain = 0;
+                    for (int r = 0; r < 3; r++)
+                    for (int c = 0; c < 3; c++)
+                        gain += ((double)after[r,c] - before[r,c]) * volumePerNormalizedHeight;
+                    return gain;
+                }
+                double gain = StoredGain();
+                float center = Mathf.Clamp(after[1,1] + (float)((requested-gain) / volumePerNormalizedHeight), before[1,1], 1f);
+                if (center != after[1,1])
+                {
+                    nextTrainingPatch[1,1] = center;
+                    trainingTerrain.SetHeightsDelayLOD(x-1, z-1, nextTrainingPatch);
+                    after = trainingTerrain.GetHeights(x-1, z-1, 3, 3);
+                    gain = StoredGain();
+                }
+                if (gain <= 0) return false; // Retain the physical fragment until it can be represented.
+                feeDepositRoundingM3 = requested - gain;
+            }
             double sampleArea = (double)spacing.x * spacing.z;
             double insideCut = 0, outsideCut = 0, originalSource = 0;
             for (int row = 0; row < 3; row++)
@@ -732,15 +770,8 @@ public class SoilParticleSettings : MonoBehaviour
             {
                 int sx = changedSamples.x + col, sz = changedSamples.y + row;
                 double oldHeight = (double)before[row, col] * spacing.y, newHeight = (double)after[row, col] * spacing.y;
-                double insideArea = cutBox.SampleArea(sx, sz);
-                if (newHeight < oldHeight)
-                {
-                    insideCut += (oldHeight - newHeight) * insideArea;
-                    outsideCut += (oldHeight - newHeight) * Math.Max(0, sampleArea - insideArea);
-                }
-                double fillArea = fillBox.SampleArea(sx, sz);
-                originalSource += sampleArea * TrackDepositedLayer(new Vector2Int(sx, sz), fillArea, oldHeight,
-                    newHeight, insideArea / sampleArea, depositedSource, dischargedPayload);
+                originalSource += AccountColumn(sx, sz, sampleArea, oldHeight, newHeight, depositedSource,
+                    dischargedPayload, ref insideCut, ref outsideCut);
             }
             TrainingInsideCutM3 += insideCut;
             TrainingOutsideCutM3 += outsideCut;
@@ -753,6 +784,20 @@ public class SoilParticleSettings : MonoBehaviour
         fillBox.MarkChanged(changedSamples);
         trainingTerrainDirty = true;
         return true;
+    }
+
+    private double AccountColumn(int x, int z, double area, double before, double after, double source, bool carried,
+                                 ref double insideCut, ref double outsideCut)
+    {
+        if (after == before) return 0;
+        double insideArea = cutBox.SampleArea(x, z);
+        if (after < before)
+        {
+            insideCut += (before - after) * insideArea;
+            outsideCut += (before - after) * Math.Max(0, area - insideArea);
+        }
+        return area * TrackDepositedLayer(new Vector2Int(x, z), fillBox.SampleArea(x, z),
+            before, after, insideArea / area, source, carried);
     }
 
     // Return the thickness of A-origin soil removed from this column. Fractions preserve mixed edge cells.
@@ -832,13 +877,14 @@ public class SoilParticleSettings : MonoBehaviour
             Vector3 point = rock.transform.position;
             var detector = rock.GetComponent<RockObjectDetector>();
             bool dischargedPayload = detector.WasInTrainingPayload && !InsideTrainingPayload(point);
-            double source = particle_volume > 0 ? Math.Clamp(detector.CutZoneSourceM3 / particle_volume, 0, 1) : 0;
-            if (ChangeTrainingPatch(point, particle_volume, dischargedPayload, out bool inFill, out _, source))
+            double source = Math.Clamp(detector.CutZoneSourceM3 / detector.VolumeM3, 0, 1);
+            if (ChangeTrainingPatch(point, (float)detector.VolumeM3, dischargedPayload, out bool inFill, out _, source))
             {
                 if (trainingDig.Contains(point)) returnedToDigCount++;
-                if (inFill && detector.TrainingCarried) depositedParticles++;
+                if (inFill && detector.TrainingCarried) depositedM3 += detector.VolumeM3;
+                DiscardTrainingRock(rock);
             }
-            DiscardTrainingRock(rock);
+            else if (Fee == null) DiscardTrainingRock(rock);
             return;
         }
         ModifyTerrain(rock.transform.position, particle_volume);
@@ -926,8 +972,9 @@ public class SoilParticleSettings : MonoBehaviour
                 for (var i = 0; i < rocks.Count; i++)
                 {
                     var rock1 = rocks[i];
+                    float fraction = Fee == null ? 1f : Mathf.Min(1f, (float)(rock1.GetComponent<RockObjectDetector>().VolumeM3 / particle_volume));
                     ApplyParticleForce(rock1.GetComponent<Rigidbody>(), job.stickForces[i], job.repulseForces[i],
-                        stickForce, repulseForce);
+                        stickForce * fraction, repulseForce * fraction);
                 }
             }
             job_positions.Dispose();

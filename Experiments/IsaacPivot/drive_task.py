@@ -5,12 +5,13 @@ import math
 import torch
 
 from .observations import delta_angle, heading, observe
+from .soil_task_model import BOX_WIDTH
 from .task import DECIMATION, DECISION_DT, PHYSICS_DT, SENSORS, PivotTask
 
 
-def footprint_distance(position, center):
-    """Horizontal distance to the unrotated 2.9 m square, as in WorksiteStageEpisode.BoxDistance."""
-    outside = ((position[:, :2] - center[:, :2]).abs() - 1.45).clamp_min(0)
+def footprint_distance(position, center, width=BOX_WIDTH):
+    """Horizontal distance to the edge of an axis-aligned square."""
+    outside = ((position[:, :2] - center[:, :2]).abs() - width / 2).clamp_min(0)
     return torch.linalg.vector_norm(outside, dim=1)
 
 
@@ -100,12 +101,12 @@ class DriveTask(PivotTask):
             visible = self.active.nonzero().flatten()
             self.world.show_goals(self.target[visible], visible, reframe=bool((ids == 0).any().item()))
 
-    def observation(self):
+    def observation(self, *, cut_width=BOX_WIDTH):
         obs = observe(
             **{key: self.s[key] for key in SENSORS}, goal_position=self.target, cut_center=self.cut,
             start_position=self.start, start_heading=self.start_yaw, goal_heading=self.goal_yaw,
             elapsed=self.time, episode_seconds=self.seconds, rear_turn=torch.deg2rad(self.turn),
-            hold_seconds=self.pivot_hold, pivot_heading=self.cached_heading,
+            hold_seconds=self.pivot_hold, pivot_heading=self.cached_heading, cut_width=cut_width,
         )
         obs[:, 20] = (self.pivot_time / 35).clamp(0, 1)
         return obs

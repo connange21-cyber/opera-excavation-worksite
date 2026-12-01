@@ -55,6 +55,11 @@ public sealed class DigFillTrainingMap : MonoBehaviour
     TerrainData ground;
     Vector3 moundCenter, pitCenter;
     float moundRadius = MoundRadius, pitRadius = PitRadius, moundHeight = 1f, pitDepth = 1f;
+    float zoneLengthScale = 1f;
+    float zoneMinGapM;
+    int mapScale = 1;
+    int ActiveResolution => (Resolution - 1) * mapScale + 1;
+    internal float PlayableHalfWidth => 14f * mapScale;
     float chassisYaw, driveParkOffset;
     Vector3 initialJointOffset;
     float[,] initialHeights;
@@ -124,6 +129,9 @@ public sealed class DigFillTrainingMap : MonoBehaviour
 
     public void ResetTrialLayout(int layoutSeed)
     {
+        SetMapScale(1);
+        zoneLengthScale = 1f;
+        zoneMinGapM = 0f;
         SetTerrainProfile(false);
         chassisYaw = 0;
         initialJointOffset = Vector3.zero;
@@ -136,7 +144,7 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         ApplyLayout();
     }
 
-    internal void ResetStageLayout(int seed, string stage, int phase, bool fee = false)
+    internal void ResetStageLayout(int seed, string stage, int phase, WorksiteFeeSoil fee = null)
     {
         var rng = new System.Random(seed);
         float Draw(float min, float max) => Mathf.Lerp(min, max, (float)rng.NextDouble());
@@ -146,6 +154,10 @@ public sealed class DigFillTrainingMap : MonoBehaviour
             return new Vector2(Mathf.Sin(theta), Mathf.Cos(theta)) * radius;
         }
         bool navigation = stage == "drive" || stage == "pivot" || stage == "move";
+        bool final = stage == "final";
+        SetMapScale(final ? 2 : 1);
+        zoneLengthScale = navigation ? 1f : fee?.ZoneLengthScale ?? 1f;
+        zoneMinGapM = final ? 5f : navigation ? 0f : fee?.ZoneMinGapM ?? 0f;
         SetTerrainProfile(navigation);
         chassisYaw = Draw(0f, 360f);
         initialJointOffset = Vector3.zero;
@@ -153,7 +165,7 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         {
             bool straight = stage == "drive" || stage == "move" && rng.Next(4) == 0;
             float bearing = straight ? rng.Next(2) * 180f : Draw(-180f, 180f);
-            if (stage == "pivot" && (fee || phase >= 2))
+            if (stage == "pivot" && (fee != null || phase >= 2))
                 bearing = (rng.Next(2) == 0 ? -1f : 1f) * Draw(12f, 180f);
             float radius = stage == "move" ? Draw(4f, 9f) : Draw(5f, 8f);
             if (stage == "drive" && phase == 2) driveParkOffset = bearing == 0f ? radius : -radius;
@@ -175,10 +187,11 @@ public sealed class DigFillTrainingMap : MonoBehaviour
             var cut = Point(cutRadius, cutBearing);
             float fillSide = rng.Next(2) == 0 ? -1f : 1f;
             var fill = Point(Draw(MinRadius, MaxRadius), cutBearing + fillSide * Draw(110f, 160f));
-            if (!TryLayout(cut, fill)) throw new InvalidOperationException("Stage 4 swing layout does not fit the worksite.");
+            if (!TryLayout(cut, fill) && !TryLayout(cut, -cut) && !TryLayout(cut, -cut.normalized * MaxRadius))
+                throw new InvalidOperationException("Stage 4 swing layout does not fit the worksite.");
 
             // Leave room to stop the empty bucket facing A; continuing the same swing meets real A soil.
-            var crest = Point(cutRadius, cutBearing + side * 16f);
+            var crest = Point(cutRadius, cutBearing + side * 16f * zoneLengthScale);
             moundCenter.x = crest.x;
             moundCenter.z = crest.y;
             moundRadius = Draw(.75f, .85f);
@@ -198,15 +211,33 @@ public sealed class DigFillTrainingMap : MonoBehaviour
             else
                 SampleLayout(rng); // Both real zones are initially reachable from the same working stance.
 
-            initialJointOffset = new Vector3(Draw(-2f, 3f), Draw(-4f, 2f), Draw(-3f, 3f));
+            initialJointOffset = final ? new Vector3(Draw(10f, 18f), Draw(-18f, -10f), Draw(8f, 15f)) :
+                new Vector3(Draw(-2f, 3f), Draw(-4f, 2f), Draw(-3f, 3f));
             // In later phases vary the spatial distribution inside A as well as A/B locations.
             if (stage != "scoop" || phase >= 2)
             {
                 moundRadius = Draw(.9f, 1.25f);
-                moundHeight = Draw(.55f, 1f);
-                moundCenter += new Vector3(Draw(-.28f, .28f), 0f, Draw(-.28f, .28f));
+                moundHeight = final && fee?.MoundHeightRange is Vector2 range ? Draw(range.x, range.y) : Draw(.55f, 1f);
+                moundCenter += mapScale * new Vector3(Draw(-.28f, .28f), 0f, Draw(-.28f, .28f));
                 pitRadius = Draw(.85f, 1.15f);
                 pitDepth = Draw(.55f, 1f);
+            }
+        }
+        if (!navigation)
+        {
+            moundRadius *= zoneLengthScale;
+            pitRadius *= zoneLengthScale;
+            pitDepth *= fee?.PitDepthScale ?? 1f;
+            // The 4A-1 swing alignment fixture needs an empty approach to A.
+            if (fee != null && fee.MoundRadiusScale != 1f && (stage != "scoop" || phase >= 2))
+            {
+                Vector3 half = DigZone.extents;
+                moundRadius = Mathf.Min(moundRadius * fee.MoundRadiusScale, Mathf.Min(half.x, half.z));
+                // Keep the enlarged pile inside A by moving its crest inward only as needed.
+                Vector3 center = DigZone.center - transform.position;
+                float roomX = half.x - moundRadius, roomZ = half.z - moundRadius;
+                moundCenter.x = center.x + Mathf.Clamp(moundCenter.x - center.x, -roomX, roomX);
+                moundCenter.z = center.z + Mathf.Clamp(moundCenter.z - center.z, -roomZ, roomZ);
             }
         }
         ApplyLayout();
@@ -256,6 +287,13 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         {
             if (TryLayout(SamplePoint(), SamplePoint())) return;
         }
+        if (mapScale > 1)
+        {
+            var cut = SamplePoint();
+            float span = zoneLengthScale * Mathf.Max(cutBox.size.x + fillBox.size.x, cutBox.size.z + fillBox.size.z) / Mathf.Sqrt(2f);
+            float radius = Mathf.Max(MaxRadius * mapScale, zoneMinGapM + span + .001f - cut.magnitude);
+            if (TryLayout(cut, -cut.normalized * radius)) return;
+        }
         // Check the limiting radii at the sector edges and around the ring (0 and 360 coincide).
         int segments = Mathf.Max(1, Mathf.CeilToInt((bearingRange.y - bearingRange.x) / 45f));
         int count = 2 * (segments + 1);
@@ -264,13 +302,13 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         for (int i = 0; i < count; i++)
             for (int j = 0; j < count; j++)
                 if (TryLayout(BoundaryPoint((firstCut + i) % count), BoundaryPoint((firstFill + j) % count))) return;
-        throw new ArgumentException("The A/B footprints do not fit separately in the sampling ranges. Widen the ranges or reduce the box sizes.");
+        throw new ArgumentException("The A/B footprints and minimum gap do not fit inside the sampling ranges.");
     }
 
     Vector2 SectorPoint(float radialFraction, float angularFraction)
     {
         // Sample r squared so equal-area patches are equally likely before footprint rejection.
-        float r = Mathf.Sqrt(Mathf.Lerp(radiusRange.x * radiusRange.x, radiusRange.y * radiusRange.y, radialFraction));
+        float r = mapScale * Mathf.Sqrt(Mathf.Lerp(radiusRange.x * radiusRange.x, radiusRange.y * radiusRange.y, radialFraction));
         float theta = Mathf.Deg2Rad * Mathf.Lerp(bearingRange.x, bearingRange.y, angularFraction);
         return new Vector2(r * Mathf.Sin(theta), r * Mathf.Cos(theta));
     }
@@ -278,12 +316,21 @@ public sealed class DigFillTrainingMap : MonoBehaviour
     bool TryLayout(Vector2 a, Vector2 b)
     {
         Bounds cut = cutBox, fill = fillBox;
+        var scale = new Vector3(zoneLengthScale, mapScale, zoneLengthScale);
+        cut.size = Vector3.Scale(cut.size, scale);
+        fill.size = Vector3.Scale(fill.size, scale);
         cut.center = new Vector3(a.x, VirtualGoal ? 0f : cut.center.y, a.y);
         fill.center = new Vector3(b.x, fill.center.y, b.y);
         // The soil tracker works on an XZ heightmap. Keep one grid cell between full footprints.
-        if (Mathf.Abs(a.x - b.x) < cut.extents.x + fill.extents.x + GridSpacing &&
-            Mathf.Abs(a.y - b.y) < cut.extents.z + fill.extents.z + GridSpacing)
+        float dx = Mathf.Abs(a.x - b.x), dz = Mathf.Abs(a.y - b.y);
+        float halfWidth = cut.extents.x + fill.extents.x, halfDepth = cut.extents.z + fill.extents.z;
+        if (dx < halfWidth + GridSpacing && dz < halfDepth + GridSpacing)
             return false;
+        if (zoneMinGapM > 0f)
+        {
+            float gapX = Mathf.Max(0f, dx - halfWidth), gapZ = Mathf.Max(0f, dz - halfDepth);
+            if (gapX * gapX + gapZ * gapZ < zoneMinGapM * zoneMinGapM) return false;
+        }
         if (!InsideTerrain(cut) || !InsideTerrain(fill)) return false;
         moundCenter = cut.center;
         pitCenter = fill.center;
@@ -292,9 +339,9 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         return true;
     }
 
-    static bool InsideTerrain(Bounds box)
+    bool InsideTerrain(Bounds box)
     {
-        float limit = GroundWidth * 0.5f - GridSpacing;
+        float limit = GroundWidth * mapScale * 0.5f - GridSpacing;
         return box.min.x >= -limit && box.max.x <= limit && box.min.z >= -limit && box.max.z <= limit;
     }
 
@@ -362,12 +409,23 @@ public sealed class DigFillTrainingMap : MonoBehaviour
         fillOutline = Outline("B - deposited soil", FillZone, fillMarker);
     }
 
+    void SetMapScale(int scale)
+    {
+        if (mapScale == scale) return;
+        mapScale = scale;
+        ground.heightmapResolution = ActiveResolution;
+        ground.size = new Vector3(GroundWidth, GroundHeight, GroundWidth) * mapScale;
+        Surface.transform.position = transform.position - ground.size * .5f;
+        initialHeights = null;
+    }
+
     float[,] BuildHeights()
     {
-        initialHeights ??= new float[Resolution, Resolution];
+        int resolution = ActiveResolution;
+        initialHeights ??= new float[resolution, resolution];
         // Reset even when this trial moves the two features away from their previous positions.
-        for (int z = 0; z < Resolution; z++)
-            for (int x = 0; x < Resolution; x++)
+        for (int z = 0; z < resolution; z++)
+            for (int x = 0; x < resolution; x++)
                 initialHeights[z, x] = .5f;
         if (!VirtualGoal)
         {
@@ -379,13 +437,13 @@ public sealed class DigFillTrainingMap : MonoBehaviour
 
     void AddProfile(Vector3 center, float radius, float height)
     {
-        const float half = GroundWidth / 2;
-        int SampleIndex(float coordinate) => Mathf.Clamp(Mathf.RoundToInt((coordinate + half) / GridSpacing), 0, Resolution - 1);
+        float half = GroundWidth * mapScale / 2;
+        int SampleIndex(float coordinate) => Mathf.Clamp(Mathf.RoundToInt((coordinate + half) / GridSpacing), 0, ActiveResolution - 1);
         int firstX = SampleIndex(center.x - radius), lastX = SampleIndex(center.x + radius);
         int firstZ = SampleIndex(center.z - radius), lastZ = SampleIndex(center.z + radius);
         for (int z = firstZ; z <= lastZ; z++)
             for (int x = firstX; x <= lastX; x++)
-                initialHeights[z, x] += height / GroundHeight * Profile(x * GridSpacing - half, z * GridSpacing - half, center, radius);
+                initialHeights[z, x] += height / (GroundHeight * mapScale) * Profile(x * GridSpacing - half, z * GridSpacing - half, center, radius);
     }
 
     static float Profile(float x, float z, Vector3 center, float radius)

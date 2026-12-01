@@ -10,6 +10,10 @@ from .soil_task_model import BUCKET_CAPACITY_M3, WorksiteSoil
 from .task import DECIMATION, PHYSICS_DT
 
 
+SCOOP_RETENTION_SECONDS = 2.0
+DUMP_SUCCESS_FRACTION = .70
+
+
 def _polar(radius, clockwise_degrees):
     angle = torch.deg2rad(clockwise_degrees)
     return torch.stack((radius * angle.cos(), -radius * angle.sin()), dim=1)
@@ -32,10 +36,15 @@ class SoilTask(DriveTask):
                  "loaded_before_alignment", "empty_bucket_aligned", "cut_target", "load_target",
                  "loaded_lift", "loaded_and_lifted", "source_retained_in_B")
     scoop_goals = ("empty_bucket_aligned", "cut_target", "load_target", "loaded_lift", "loaded_and_lifted")
+    dump_success_bonuses = {1: 0., 2: 1.}
 
     def __init__(self, world, num_envs, device, seconds, goal, seed, *, stage, phase, scoop_policy=None):
-        if stage not in ("scoop", "dump") or not 1 <= phase <= (5 if stage == "scoop" else 2):
-            raise ValueError("Select a scoop phase 1–5 or dump phase 1–2.")
+        if stage == "dump":
+            if phase not in self.dump_success_bonuses:
+                choices = ", ".join(f"4B-{p}" for p in self.dump_success_bonuses)
+                raise ValueError(f"Available dump steps: {choices}.")
+        elif stage != "scoop" or phase not in range(1, 6):
+            raise ValueError("Select a scoop phase 1–5 or a dump phase.")
         if (stage == "dump") != (scoop_policy is not None):
             raise ValueError("Only the dump stage uses a frozen scoop policy to prepare each load.")
         super().__init__(world, num_envs, device, seconds, goal, seed)
@@ -57,6 +66,13 @@ class SoilTask(DriveTask):
         self.last_load = torch.zeros_like(self.time)
         self.last_lift = torch.zeros_like(self.time)
         self.minimum_loaded_z = torch.full_like(self.time, torch.inf)
+        if self.scoop_phase == 5:
+            # All lanes share a physical tick; resets clear only the affected column.
+            ticks = math.ceil(SCOOP_RETENTION_SECONDS / PHYSICS_DT)
+            self.retained_load_window = self.time.new_zeros((ticks, self.n))
+            self.retained_load_slot = 0
+            self.best_retained_load = torch.zeros_like(self.time)
+            self.minimum_carry_z = torch.full_like(self.time, torch.inf)
         self.phase_score = torch.zeros_like(self.time)
         self.start_dump_load_m3 = torch.zeros_like(self.time)
         self.retained_at_start = torch.zeros_like(self.time)
@@ -84,10 +100,35 @@ class SoilTask(DriveTask):
     def deposited_a_m3(self):
         return self.soil.retained_a_in_b_m3
 
+    def _zones_too_close(self, cut, fill):
+        delta = (cut - fill).abs()
+        close = delta.amax(dim=1) < self.soil.box_width + .125
+        minimum = self.soil.zone_min_gap_m
+        if minimum > 0:
+            clearance = (delta - self.soil.box_width).clamp_min(0.)
+            close |= clearance.square().sum(dim=1) < minimum**2
+        return close
+
+    def _opposite_fill(self, cut):
+        opposite = -cut
+        # The outer reach gives the wider zones room even along a diagonal.
+        extend = self._zones_too_close(cut, opposite)
+        radius = cut.norm(dim=1, keepdim=True)
+        layout_scale = getattr(self.world, "map_scale", 1)
+        outer_radius = torch.full_like(radius, 4.2 * layout_scale)
+        if layout_scale > 1:
+            # The circumscribed disks give a conservative bound for any square orientation.
+            required = self.soil.zone_min_gap_m + math.sqrt(2) * self.soil.box_width + .001 - radius
+            outer_radius = torch.maximum(outer_radius, required)
+        outer = opposite * (outer_radius / radius)
+        return torch.where(extend[:, None], outer, opposite)
+
     def _spawn_parameters(self, ids):
         count = ids.numel()
+        layout_scale = getattr(self.world, "map_scale", 1)
         yaw = self.draw(0, 360, count)
         joints = yaw.new_tensor([-46, 114, 46, 0]).expand(count, -1).clone()
+        scale = self.soil.zone_length_scale
         if self.scoop_phase == 1:
             side = torch.where(self.draw(0, 1, count) < .5, -1., 1.)
             cut_bearing = yaw + side * self.draw(32, 65, count)
@@ -95,34 +136,44 @@ class SoilTask(DriveTask):
             cut = _polar(radius, cut_bearing)
             fill_side = torch.where(self.draw(0, 1, count) < .5, -1., 1.)
             fill = _polar(self.draw(3.1, 4.2, count), cut_bearing + fill_side * self.draw(110, 160, count))
-            crest = _polar(radius, cut_bearing + side * 16)
+            overlap = self._zones_too_close(cut, fill)
+            fill = torch.where(overlap[:, None], self._opposite_fill(cut), fill)
+            crest = _polar(radius, cut_bearing + side * (16 * scale))
             mound_radius, height = self.draw(.75, .85, count), self.draw(.94, 1., count)
             joints[:, 0] += self.draw(2.85, 3.15, count)
         else:
-            # Unity samples uniformly in the annulus and rejects intersecting A/B footprints.
+            # Sample uniformly in the annulus and reject pairs with inadequate edge clearance.
             cut = yaw.new_zeros((count, 2))
             fill = torch.zeros_like(cut)
             remaining = torch.arange(count, device=self.device)
             for _ in range(128):
                 n = remaining.numel()
-                cut[remaining] = _polar(self.draw(3.1**2, 4.2**2, n).sqrt(), self.draw(0, 360, n))
-                fill[remaining] = _polar(self.draw(3.1**2, 4.2**2, n).sqrt(), self.draw(0, 360, n))
-                overlap = (cut[remaining] - fill[remaining]).abs().amax(dim=1) < 2.9 + .125
+                cut[remaining] = _polar(self.draw(3.1**2, 4.2**2, n).sqrt() * layout_scale, self.draw(0, 360, n))
+                fill[remaining] = _polar(self.draw(3.1**2, 4.2**2, n).sqrt() * layout_scale, self.draw(0, 360, n))
+                overlap = self._zones_too_close(cut[remaining], fill[remaining])
                 remaining = remaining[overlap]
                 if not remaining.numel():
                     break
             if remaining.numel():
-                fill[remaining] = -cut[remaining]
+                fill[remaining] = self._opposite_fill(cut[remaining])
             radius = cut.norm(dim=1)
             cut_bearing = torch.rad2deg(torch.atan2(-cut[:, 1], cut[:, 0]))
-            crest = cut + self.draw(-.28, .28, count * 2).reshape(count, 2)
+            crest = cut + self.draw(-.28, .28, count * 2).reshape(count, 2) * layout_scale
             mound_radius, height = self.draw(.9, 1.25, count), self.draw(.55, 1., count)
             joints[:, 0] += self.draw(-2, 3, count)
             joints[:, 1] += self.draw(-4, 2, count)
             joints[:, 2] += self.draw(-3, 3, count)
+        if self.soil.zone_min_gap_m > 0 and self._zones_too_close(cut, fill).any().item():
+            raise ValueError("The A/B footprints and minimum gap do not fit inside the sampling ranges.")
         self.fill[ids, :2], self.fill[ids, 2] = fill, -.05
+        mound_radius *= scale
+        if self.scoop_phase != 1 and self.soil.mound_radius_scale != 1.:
+            half = self.soil.box_width / 2
+            mound_radius = (mound_radius * self.soil.mound_radius_scale).clamp_max(half)
+            room = (half - mound_radius)[:, None]
+            crest = cut + (crest - cut).clamp(-room, room)
         self.soil.reset(ids, cut, fill, crest, mound_radius, self._episode_mound_height(height),
-                        self.draw(.85, 1.15, count), self.draw(.55, 1., count))
+                        self.draw(.85, 1.15, count) * scale, self.draw(.55, 1., count) * self.soil.pit_depth_scale)
         return yaw, joints, cut_bearing - yaw, radius
 
     def _spawn(self, ids):
@@ -136,12 +187,16 @@ class SoilTask(DriveTask):
                       self.start_dump_load_m3, self.retained_at_start, self.prior_delivery):
             field[ids] = 0.
         self.minimum_loaded_z[ids] = torch.inf
+        if self.scoop_phase == 5:
+            self.retained_load_window[:, ids] = 0.
+            self.best_retained_load[ids] = 0.
+            self.minimum_carry_z[ids] = torch.inf
 
     def _start_settled(self, ids):
         self._reset_reference(ids)
         self.initial[ids] = self.pivot_offset[ids]
         self.error[ids] = self.initial[ids].abs()
-        self.initial_distance[ids] = footprint_distance(self.s["base_position"][ids], self.cut[ids])
+        self.initial_distance[ids] = footprint_distance(self.s["base_position"][ids], self.cut[ids], self.soil.box_width)
         self.distance[ids] = self.initial_distance[ids]
         pivot = self.s["swing_position"][ids, :2]
         self.anchored_target[ids] = self.cut[ids, :2] - pivot
@@ -153,7 +208,7 @@ class SoilTask(DriveTask):
             self.world.show_soil(self.soil, self.cut, self.fill, reframe=bool((ids == 0).any().item()))
 
     def observation(self):
-        obs = super().observation()
+        obs = super().observation(cut_width=self.soil.box_width)
         s = self.s
         relative = _to_local(s["base_quat"], self.fill - s["tip_position"])
         obs[:, 53], obs[:, 54], obs[:, 55] = -relative[:, 1] / 8, relative[:, 2] / 8, relative[:, 0] / 8
@@ -236,9 +291,20 @@ class SoilTask(DriveTask):
             self.phase_score = torch.where(valid, lift, self.phase_score)
             return gain, valid & (lift >= .999)
         clear = (tip[:, 2] >= self.soil.surface_height(tip) + .08) & ~self.s["bucket_grounded"].bool()
-        self.hold = torch.where(valid, torch.where(loaded & (lift >= .999) & clear, self.hold + PHYSICS_DT, 0.), self.hold)
-        success = valid & (self.hold + .0001 >= .5)
-        return gain + success.float(), success
+        # Existing policies observe this loaded-lift timer in slot 22.
+        self.hold = torch.where(valid, torch.where(loaded & (lift >= .999) & clear,
+                                                  self.hold + PHYSICS_DT, 0.), self.hold)
+        # Partial A loads can also earn retention credit after a 15 cm lift.
+        carry_low = torch.where(load > 0, torch.minimum(self.minimum_carry_z, tip[:, 2]), torch.inf)
+        self.minimum_carry_z = torch.where(valid, carry_low, self.minimum_carry_z)
+        elevated = tip[:, 2] - carry_low >= .15 * .999
+        self.retained_load_window[self.retained_load_slot] = torch.where(valid & elevated & clear, load, 0.)
+        self.retained_load_slot = (self.retained_load_slot + 1) % self.retained_load_window.size(0)
+        # The smallest load across every tick in this window survived the full two seconds.
+        held_load = self.retained_load_window.amin(dim=0)
+        improvement = (held_load - self.best_retained_load).clamp_min(0)
+        self.best_retained_load += improvement
+        return gain + improvement, valid & (held_load + 1e-6 >= .8)
 
     def _start_dump(self, ids):
         self.needs_scoop[ids] = False
@@ -254,19 +320,40 @@ class SoilTask(DriveTask):
         gain = delivered - self.prior_delivery
         self.prior_delivery = torch.where(valid, delivered, self.prior_delivery)
         if self.phase == 1:
-            self.phase_score = torch.where(valid, (delivered / .7).clamp(0, 1), self.phase_score)
-        success = valid & (delivered + 1e-6 >= .7)
-        return gain + (success.float() if self.phase == 2 else 0.), success
+            self.phase_score = torch.where(valid, (delivered / DUMP_SUCCESS_FRACTION).clamp(0, 1), self.phase_score)
+        success = valid & (delivered + 1e-6 >= DUMP_SUCCESS_FRACTION)
+        return gain + self.dump_success_bonuses[self.phase] * success.float(), success
 
-    @torch.no_grad()
-    def step(self, actions):
-        start_active = self.active.clone()
+    def _select_primitives(self, actions):
         if self.scoop_policy is not None:
             setup = (self.active & self.needs_scoop).nonzero().flatten()
             if setup.numel():
                 logits, _ = self.scoop_policy(self.observation()[setup])
                 actions = actions.clone()
                 actions[setup] = logits.argmax(dim=1)
+        return actions
+
+    def _task_reward(self, action_boundary):
+        if self.stage == "scoop":
+            valid = self.active.clone()
+            gain, success = self._scoop_reward(valid)
+        else:
+            valid = self.learning_mask
+            _, loaded_lifted = self._scoop_reward(self.active & self.needs_scoop)
+            gain, success = self._dump_reward(valid)
+            if action_boundary:
+                transferring = loaded_lifted.nonzero().flatten()
+                if transferring.numel():
+                    self._start_dump(transferring)
+        return torch.where(valid, gain, 0.), success
+
+    @torch.no_grad()
+    def step(self, actions):
+        total, done = self._step_primitives(self._select_primitives(actions))
+        return self.observation(), total, done
+
+    def _step_primitives(self, actions):
+        start_active = self.active.clone()
         total = torch.zeros_like(self.time)
         for tick in range(DECIMATION):
             self._tick_pivot_observations()
@@ -277,7 +364,7 @@ class SoilTask(DriveTask):
             up_z = 1 - 2 * quat[:, 1:3].square().sum(dim=1)
             finite = (torch.isfinite(pos).all(dim=1) & torch.isfinite(quat).all(dim=1)
                       & torch.isfinite(tip).all(dim=1) & torch.isfinite(s["bucket_quat"]).all(dim=1))
-            unstable = self.active & (~finite | (pos[:, :2].abs().amax(dim=1) > 14)
+            unstable = self.active & (~finite | (pos[:, :2].abs().amax(dim=1) > 14 * getattr(self.world, "map_scale", 1))
                                       | (pos[:, 2] < -1) | (up_z < .60))
             self.unstable |= unstable
             self._end(unstable & self.needs_scoop, "setup_unstable")
@@ -287,20 +374,10 @@ class SoilTask(DriveTask):
             delta = self.target[:, :2] - pos[:, :2]
             bearing = torch.atan2(-delta[:, 1], delta[:, 0])
             self.error = torch.where(self.active, torch.rad2deg(delta_angle(bearing - heading(quat))).abs(), self.error)
-            self.distance = torch.where(self.active, footprint_distance(pos, self.cut), self.distance)
-            if self.stage == "scoop":
-                valid = self.active.clone()
-                gain, success = self._scoop_reward(valid)
-                total += torch.where(valid, gain, 0.)
-            else:
-                valid = self.learning_mask
-                _, loaded_lifted = self._scoop_reward(self.active & self.needs_scoop)
-                gain, success = self._dump_reward(valid)
-                total += torch.where(valid, gain, 0.)
-                if tick + 1 == DECIMATION:
-                    transferring = loaded_lifted.nonzero().flatten()
-                    if transferring.numel():
-                        self._start_dump(transferring)
+            distance = footprint_distance(pos, self.cut, self.soil.box_width)
+            self.distance = torch.where(self.active, distance, self.distance)
+            gain, success = self._task_reward(tick + 1 == DECIMATION)
+            total += gain
             self.success |= success
             self.phase_score.masked_fill_(success, 1.)
             self._end(success, self.success_reason)
@@ -313,4 +390,4 @@ class SoilTask(DriveTask):
         self.settling = (self.settling - 1).clamp_min_(0)
         if ready.numel():
             self._start_settled(ready)
-        return self.observation(), total, done
+        return total, done

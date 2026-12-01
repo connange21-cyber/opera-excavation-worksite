@@ -13,7 +13,7 @@ from Experiments.IsaacPivot.granular_bucket import (
     from_bucket_local, inside_bucket, spawn_at_mouth, to_bucket_local, tooth_loading_sites,
 )
 from Experiments.IsaacPivot.asset_model import REAR, TOOTH_LATERAL_M
-from Experiments.IsaacPivot.soil_task_model import CELL_AREA, CELL_SIZE_M, GRID_SIZE, LOW_XY_M, WorksiteSoil
+from Experiments.IsaacPivot.soil_task_model import CELL_AREA, CELL_SIZE_M, WorksiteSoil
 from .grain_support import contact_wrench, surface_contact
 
 
@@ -21,7 +21,11 @@ class PhysicalSoil(WorksiteSoil):
     physical_grains = True
 
     def __init__(self, world):
-        super().__init__(world.count, world.device)
+        settings = getattr(world, "settings", {})
+        super().__init__(world.count, world.device, zone_area_scale=settings.get("zone_area_scale", 1.),
+                         zone_min_gap_m=settings.get("zone_min_gap_m", 0.),
+                         mound_radius_scale=settings.get("mound_radius_scale", 1.),
+                         pit_depth_scale=settings.get("pit_depth_scale", 1.), map_scale=getattr(world, "map_scale", 1))
         self.world = world
         self.initial_mound_height_m = torch.zeros_like(self.payload_m3)
         self.initial_mound_volume_m3 = torch.zeros_like(self.payload_m3)
@@ -98,6 +102,9 @@ class PhysicalSoil(WorksiteSoil):
         self.cut_grid_m3.index_add_(0, lanes, a_bins * ((after.clamp_min(0)-before.clamp_min(0))*CELL_AREA)[:, None])
         self.fill_grid_m3.index_add_(0, lanes, b_bins * (((-after).clamp_min(0)-(-before).clamp_min(0))*CELL_AREA)[:, None])
         if cut is not None:
+            metrics = getattr(self.world, "preview_metrics", None)
+            if metrics is not None:
+                metrics.record_cut_a(lanes, cut * in_a)
             deposit = self._deposited[location]
             a_fraction = (self._deposited_a[location] / deposit.clamp_min(1e-12)).clamp(0, 1)
             recut = torch.minimum(cut, deposit)
@@ -116,7 +123,7 @@ class PhysicalSoil(WorksiteSoil):
         normal, gap, raised = surface_contact(self.height, xyz, self.radius)
         forces, torques = contact_wrench(normal, gap, raised & self.live & active[:, None],
                                          data.object_com_lin_vel_w, data.object_com_ang_vel_w, self.radius,
-                                         self.world.grain_mass, dt, self.world.settings["gravity_m_s2"])
+                                         self.world.grain_mass_by_lane, dt, self.world.settings["gravity_m_s2"])
         view = self.bodies.root_physx_view
         view.apply_forces_and_torques_at_position(
             force_data=self.bodies.reshape_data_to_view(forces).contiguous(),
@@ -132,7 +139,7 @@ class PhysicalSoil(WorksiteSoil):
         if getattr(self.world, "flat_cut_correction", False):
             _, gap, raised = surface_contact(self.height, xyz, self.radius)
             at_floor = torch.where(raised, gap.abs() <= .015, at_floor)
-        in_map = ((xyz[:, :, :2] >= LOW_XY_M) & (xyz[:, :, :2] < -LOW_XY_M)).all(-1)
+        in_map = ((xyz[:, :, :2] >= self.low_xy) & (xyz[:, :, :2] < -self.low_xy)).all(-1)
         resting = self.live & active[:, None] & ~inside & slow & at_floor & in_map
         self._settled_s = torch.where(resting, self._settled_s + dt, 0.)
         landed = self._settled_s >= .5
@@ -145,22 +152,40 @@ class PhysicalSoil(WorksiteSoil):
         ground_lane, ground_slot = lanes[keep], slots[keep]
         if ground_lane.numel():
             # Multiple particles can settle in one cell within a single tick.
-            cell = ((xyz[ground_lane, ground_slot, :2] - LOW_XY_M) / CELL_SIZE_M).floor().long().clamp(0, GRID_SIZE-1)
-            key = (ground_lane * GRID_SIZE + cell[:, 0]) * GRID_SIZE + cell[:, 1]
+            size = self.grid_size
+            cell = ((xyz[ground_lane, ground_slot, :2] - self.low_xy) / CELL_SIZE_M).floor().long().clamp(0, size-1)
+            key = (ground_lane * size + cell[:, 0]) * size + cell[:, 1]
             unique, inverse, counts = torch.unique(key, return_inverse=True, return_counts=True)
             total = counts.to(self.height.dtype) * self.grain_volume
             a_volume = torch.zeros_like(total).index_add_(0, inverse, self._source_a[ground_lane, ground_slot])
-            self._ledger(unique // (GRID_SIZE**2), unique // GRID_SIZE % GRID_SIZE, unique % GRID_SIZE,
+            self._ledger(unique // (size**2), unique // size % size, unique % size,
                          total, incoming_a=a_volume)
         self._write_slots(lanes, slots)
         self.live[lanes, slots] = False
         self._settled_s[lanes, slots] = 0.
         self._source_a[lanes, slots] = 0.
 
+    def _horizontal_wedge(self, depth, dx, dy, width):
+        """Clip the forward failure ray against each real height cell in the blade footprint."""
+        contact = self.world.fee_contact
+        along = dx * contact.cut_direction_xy[:, :1] + dy * contact.cut_direction_xy[:, 1:]
+        # The horizontal rake, material and hence beta are shared across the strips.
+        beta = contact.failure_angle_deg.reshape(self.world.count, -1)[:, :1]
+        tangent = torch.deg2rad(beta).tan()
+        # Keep the swept bed behind the lip; cap the forward reach at one blade width.
+        start = (along - CELL_SIZE_M / 2).clamp(-.12, width)
+        end = (along + CELL_SIZE_M / 2).clamp(-.12, width)
+        end = torch.minimum(end, depth / tangent.clamp_min(1e-8))
+        covered = (end - start).clamp_min(0.)
+        # Average the piecewise-linear cut thickness over the covered cell interval.
+        positive_run = (end.clamp_min(0.).square() - start.clamp_min(0.).square()).clamp_min(0.)
+        depth = (depth - tangent * positive_run / (2 * covered.clamp_min(1e-8))).clamp_min(0.)
+        return depth, covered / CELL_SIZE_M
+
     def _release(self, previous, tip, quat, position, xyz, active):
         # Pending micro-cuts follow world cells as the 5x5 stencil moves with the lip.
         # Soil stays on the raster until one whole particle can be placed outside the mouth.
-        corner = (((tip[:, :2] - LOW_XY_M) / CELL_SIZE_M).floor().long()-2).clamp(0, GRID_SIZE-5)
+        corner = (((tip[:, :2] - self.low_xy) / CELL_SIZE_M).floor().long()-2).clamp(0, self.grid_size-5)
         ix, iy = corner[:, :1] + self._patch_x, corner[:, 1:] + self._patch_y
         ox, oy = ix - self._corner[:, :1], iy - self._corner[:, 1:]
         overlap = (ox >= 0) & (ox < 5) & (oy >= 0) & (oy < 5)
@@ -172,18 +197,18 @@ class PhysicalSoil(WorksiteSoil):
         length = (sx.square()+sy.square()).sqrt().clamp_min(1e-6)
         sx, sy = sx[:, None]/length[:, None], sy[:, None]/length[:, None]
         dx, dy = self.positions[ix] - tip[:, :1], self.positions[iy] - tip[:, 1:2]
-        width = self.world.fee_contact.settings["blade_width_m"]
+        contact = self.world.fee_contact
+        width = contact.settings["blade_width_m"]
+        horizontal_reference = contact.settings.get("failure_angle_reference") == "horizontal"
         lateral = dx*sx + dy*sy
         area = ((width/2 + CELL_SIZE_M/2 - lateral.abs()) / CELL_SIZE_M).clamp(0, 1)
-        area *= ((.12 + CELL_SIZE_M/2 - (dx*sy - dy*sx).abs()) / CELL_SIZE_M).clamp(0, 1) * CELL_AREA
         travel = tip - previous
         advance = (travel[:, :1]*sy - travel[:, 1:2]*sx).abs()
         advance += .15 * (travel[:, :1]*sx + travel[:, 1:2]*sy).abs() + (-travel[:, 2:3]).clamp_min(0)
         depth = (top - tip[:, 2:3]).clamp_min(0)
-        in_map = ((tip[:, :2] >= LOW_XY_M) & (tip[:, :2] < -LOW_XY_M)).all(-1)
+        in_map = ((tip[:, :2] >= self.low_xy) & (tip[:, :2] < -self.low_xy)).all(-1)
         floor_path = getattr(self.world, "flat_cut_correction", False)
         if floor_path:
-            contact = self.world.fee_contact
             on_floor = contact.floor_indent > 0
             # Debit soil above the blade at this part of its width, including
             # when the outer tooth is downhill of a centre tooth in free air.
@@ -195,12 +220,17 @@ class PhysicalSoil(WorksiteSoil):
             depth = torch.where(on_floor[:, None], (top + contact.floor_indent[:, None]).clamp_min(0), depth)
             floor_pending = self._failed_floor[self._lanes, ix, iy]
             pending = torch.where(on_floor[:, None], floor_pending, pending)
+        if horizontal_reference:
+            depth, coverage = self._horizontal_wedge(depth, dx, dy, width)
+        else:
+            coverage = ((.12 + CELL_SIZE_M/2 - (dx*sy - dy*sx).abs()) / CELL_SIZE_M).clamp(0, 1)
+        area *= coverage * CELL_AREA
         enabled = active & in_map & ((depth * area).sum(1) > 0) & ~self.live.all(1)
         pending *= enabled[:, None]
         capacity = (depth * area - pending).clamp_min(0)
         proposal = torch.minimum(capacity, advance * area) * (enabled & self.world.yielded)[:, None]
         if floor_path:
-            cell = ((tip[:, :2] - LOW_XY_M) / CELL_SIZE_M).floor().long().clamp(0, GRID_SIZE-1)
+            cell = ((tip[:, :2] - self.low_xy) / CELL_SIZE_M).floor().long().clamp(0, self.grid_size-1)
             face = (self._lanes[:, 0], cell[:, 0], cell[:, 1])
             used = self._unseen_used[face]
             extra = torch.minimum(contact.unresolved_sweep, (contact.floor_indent - used).clamp_min(0.))
@@ -254,8 +284,8 @@ class PhysicalSoil(WorksiteSoil):
             sites = torch.cat((sites, extra_sites, loading_sites), 1)
         distances = torch.cdist(sites, xyz[lanes]).masked_fill(~self.live[lanes, None, :], math.inf).amin(2)
         # Restrict release sites to the soil skin and keep new grains clear of the rigid floor.
-        ij = ((sites[:, :, :2] - LOW_XY_M) / CELL_SIZE_M - .5).clamp(0, GRID_SIZE-1)
-        lo, hi = ij.long(), (ij.long()+1).clamp_max(GRID_SIZE-1)
+        ij = ((sites[:, :, :2] - self.low_xy) / CELL_SIZE_M - .5).clamp(0, self.grid_size-1)
+        lo, hi = ij.long(), (ij.long()+1).clamp_max(self.grid_size-1)
         fx, fy = (ij-lo).unbind(-1)
         row = lanes[:, None]
         near = torch.lerp(self.height[row, lo[...,0],lo[...,1]], self.height[row, hi[...,0],lo[...,1]], fx)

@@ -99,26 +99,96 @@ class SoilTaskTest(unittest.TestCase):
                 self.assertAlmostEqual(reward.item(), .25 if phase == 2 else 1.)
 
     def test_lift_tracks_height_only_while_sufficient_a_soil_is_in_bucket(self):
-        for phase in (4, 5):
-            task, world = self.create("scoop", phase)
-            with patch.object(task.soil, "step"):
-                task.soil.payload_m3[:], task.soil.payload_a_m3[:] = .075, .05
-                task.step(task.brake)
-                world.tip[:, 2] += .3
-                self.assertFalse(task.step(task.brake)[2].item())
-                task.soil.payload_a_m3.fill_(.06)
-                task.step(task.brake)
-                world.tip[:, 2] += .16
-                _, _, done = task.step(task.brake)
-                if phase == 5:
-                    self.assertFalse(done.item())
-                    task.step(task.brake)
-                    _, _, done = task.step(task.brake)
-                self.assertTrue(done.item() and task.success.item())
+        task, world = self.create("scoop", 4)
+        with patch.object(task.soil, "step"):
+            task.soil.payload_m3[:], task.soil.payload_a_m3[:] = .075, .05
+            task.step(task.brake)
+            world.tip[:, 2] += .3
+            self.assertFalse(task.step(task.brake)[2].item())
+            task.soil.payload_a_m3.fill_(.06)
+            task.step(task.brake)
+            world.tip[:, 2] += .16
+            _, _, done = task.step(task.brake)
+            self.assertTrue(done.item() and task.success.item())
+
+    def test_hold_pays_only_improvements_to_the_two_second_minimum(self):
+        task, _ = self.create("scoop", 5)
+        def tick():
+            reward, success = task._scoop_reward(task.active)
+            return reward.item(), success.item()
+
+        task.soil.payload_m3.fill_(.075)  # Includes 45 L from outside A.
+        task.soil.payload_a_m3.fill_(.030)
+        tick()
+        task.s["tip_position"][:, 2] += .16
+        for _ in range(99):
+            self.assertEqual(tick(), (0., False))
+        reward, success = tick()
+        self.assertAlmostEqual(reward, .4, places=6)
+        self.assertFalse(success)
+        self.assertEqual(task.hold.item(), 0.)  # Legacy loaded-lift observation still requires 60 L.
+        self.assertEqual(tick(), (0., False))
+
+        # A momentary spill to 15 L remains the bottleneck until it ages out.
+        task.soil.payload_a_m3.fill_(.015)
+        tick()
+        task.soil.payload_a_m3.fill_(.045)
+        tick()  # Instantaneous load shaping is separate.
+        for _ in range(98):
+            self.assertEqual(tick(), (0., False))
+        reward, success = tick()
+        self.assertAlmostEqual(reward, .2, places=6)
+        self.assertFalse(success)
+
+    def test_hold_threshold_interruption_and_lane_reset(self):
+        task, _ = self.create("scoop", 5, count=2)
+        task.soil.payload_m3.fill_(.075)
+        task.soil.payload_a_m3[:] = torch.tensor([.060, .059])
+        task._scoop_reward(task.active)
+        task.s["tip_position"][:, 2] += .16
+        for _ in range(99):
+            _, success = task._scoop_reward(task.active)
+            self.assertFalse(success.any())
+        task.s["bucket_grounded"][0] = 1
+        _, success = task._scoop_reward(task.active)
+        self.assertFalse(success.any())
+        torch.testing.assert_close(task.best_retained_load, torch.tensor([0., 59 / 75]))
+        task.reset_lanes([1])
+        self.assertEqual(task.best_retained_load.tolist(), [0., 0.])
+        self.assertFalse(task.retained_load_window[:, 1].any())
+        task.s["tip_position"][0, 2] += .16  # reset_lanes refreshed the world's snapshot.
+        for _ in range(99):
+            _, success = task._scoop_reward(task.active)
+            self.assertFalse(success.any())
+        reward, success = task._scoop_reward(task.active)
+        self.assertEqual(success.tolist(), [True, False])
+        self.assertAlmostEqual(reward[0].item(), .8, places=6)
+        self.assertAlmostEqual(task.hold[0].item(), 2., places=5)
+
+    def test_clearance_and_partial_lane_resets_preserve_other_lane_history(self):
+        task, world = self.create("scoop", 5, count=2)
+        task.soil.payload_m3.fill_(.075)
+        task.soil.payload_a_m3.fill_(.075)
+        task._scoop_reward(task.active)
+        world.tip[:, 2] += .16
+        task.s = world.snapshot()
+        # The tip was lifted far enough, but is initially only 7 cm above the local surface.
+        with patch.object(task.soil, "surface_height", return_value=world.tip[:, 2] - .07):
+            for _ in range(100):
+                task._scoop_reward(task.active)
+        self.assertFalse(task.retained_load_window.any())
+        for _ in range(99):
+            _, success = task._scoop_reward(task.active)
+            self.assertFalse(success.any())
+        task.reset_lanes([1])  # The other lane has only one tick left.
+        reward, success = task._scoop_reward(task.active)
+        self.assertEqual(success.tolist(), [True, False])
+        self.assertAlmostEqual(reward[0].item(), 1., places=6)
+        self.assertFalse(task.retained_load_window[:, 1].any())
 
     def test_handoff_only_after_frozen_scoop_and_delivered_volume_after_handoff(self):
         for phase in (1, 2):
-            task, world = self.create("dump", phase, count=2, seconds=2)
+            task, world = self.create("dump", phase, count=2, seconds=3)
             action = torch.tensor([9, 18])
             with patch.object(task.soil, "step"):
                 task.soil.payload_m3[0], task.soil.payload_a_m3[0] = .075, .06
@@ -127,9 +197,12 @@ class SoilTaskTest(unittest.TestCase):
                 torch.testing.assert_close(world.last_action, torch.tensor([6, 6]))
                 self.assertFalse(task.learning_mask.any())
                 world.tip[0, 2] += .16
-                for _ in range(3):
+                for _ in range(9):
                     _, reward, done = task.step(action)
                     self.assertFalse(reward.any() or done.any())
+                    self.assertFalse(task.learning_mask.any())
+                _, reward, done = task.step(action)
+                self.assertFalse(reward.any() or done.any())
                 self.assertEqual(task.learning_mask.tolist(), [True, False])
                 self.assertEqual(task.time[0], 0.)
                 self.assertAlmostEqual(task.start_dump_load_m3[0].item(), .06, places=6)
@@ -167,7 +240,7 @@ class SoilTaskTest(unittest.TestCase):
         self.assertGreaterEqual(soil.payload_a_m3.item(), .06)
         self.assertTrue(task.needs_scoop[0])
         world.tip_velocity[0, 2] = 1.
-        for _ in range(10):
+        for _ in range(20):
             task.step(task.brake)
             if not task.needs_scoop[0]:
                 break

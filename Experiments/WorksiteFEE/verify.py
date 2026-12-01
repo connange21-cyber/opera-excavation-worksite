@@ -19,6 +19,7 @@ from Experiments.IsaacPivot.granular_bucket import from_bucket_local, inside_buc
 from Experiments.IsaacPivot.train import viewer_experience
 from .rig import apply_blade_force, read_instruments, setup_instruments, SoilBladeContact, state_tail
 from .fee_model import cutting_force_n, load_settings, reaction_components, sample_soil
+from .grain_support import GrainMassProperties
 
 
 RUNS = Path(__file__).resolve().parents[2] / "UserSettings/WorksiteFEE/verification"
@@ -102,13 +103,16 @@ def material_trial(world, settings, material, csv_path):
         writer.writerow(["tick", "phase", "tip_x_m", "tip_y_m", "tip_z_m", "depth_m",
                          "trial_horizontal_n", "fee_horizontal_limit_n", "yielding", "grains_emitted", "grains_inside",
                          "model_fx_n", "model_fy_n", "model_fz_n", "measured_fx_n", "measured_fy_n", "measured_fz_n",
-                         "native_fx_n", "native_fy_n", "native_fz_n", "boom_nm", "arm_nm", "bucket_nm", "swing_nm"])
+                         "native_fx_n", "native_fy_n", "native_fz_n", "boom_nm", "arm_nm", "bucket_nm", "swing_nm",
+                         "rake_deg", "surface_slope_deg", "failure_angle_deg", "n_gamma", "n_c", "n_q"])
         for phase, action, seconds in motion:
             for _ in range(round(seconds/world.dt)):
                 snap = world.snap
                 tip = snap["tip_position"][0].tolist()
-                depth = max(0., soil.surface_height(tip) - tip[2])
-                gate = bool(contact.before_step(world.tip_local.new_tensor([depth]))[0])
+                surface, gradient = soil.surface_height_and_gradient(tip)
+                depth = max(0., surface - tip[2])
+                gate = bool(contact.before_step(world.tip_local.new_tensor([depth]),
+                            surface_gradient=world.tip_local.new_tensor(gradient).unsqueeze(0))[0])
                 pos, quat = snap["bucket_position"][0], snap["bucket_quat"][0]
                 sites = from_bucket_local(local_sites, pos, quat)
                 site_xyz = sites.cpu().numpy()
@@ -147,7 +151,9 @@ def material_trial(world, settings, material, csv_path):
                     raise RuntimeError("A physical observation is non-finite.")
                 writer.writerow([tick, phase, *tip, depth, float(contact.trial_n[0]), float(contact.threshold_n[0]),
                                  int(gate), len(released), inside, *command.tolist(), *raw.tolist(), *native.tolist(),
-                                 *reading["joint_torque_nm"][0].tolist()])
+                                 *reading["joint_torque_nm"][0].tolist(),
+                                 *(float(field[0]) for field in (contact.rake_deg, contact.surface_slope_deg,
+                                                                  contact.failure_angle_deg, *contact.factors))])
                 tick += 1
     debit = volume - float(soil.height.sum()*area)
     released_m3 = len(release_events)*soil.grain_volume_m3
@@ -167,11 +173,17 @@ def material_trial(world, settings, material, csv_path):
 def test_soils(world, seed, output, settings):
     records = []
     fixed_probes = []
+    clods = GrainMassProperties(world.scene["grains"]) if "unit_weight_kn_m3_range" in settings else None
     for p in settings["profiles"]:
         material = sample_soil(settings, seed, episode=0, profile=p["name"])
+        if clods is not None:
+            world.grain_mass = material.density_kg_m3 * 4 * np.pi * world.grain_radius**3 / 3
+            clods.set_lanes([0], [world.grain_mass])
         records.append(material_trial(world, settings, material, output / f"soil-{len(records)+1}.csv"))
-        capacity = cutting_force_n(settings, material, .15) * reaction_components(settings)[0]
-        fixed_probes.append(dict(material=material.profile, depth_m=.15, applied_horizontal_n=7500.,
+        capacity = cutting_force_n(settings, material, .15) * reaction_components(
+            settings, interface_friction_rad=material.interface_friction_rad)[0]
+        fixed_probes.append(dict(material=material.profile, depth_m=.15, reference_rake_deg=settings["rake_deg"],
+                                 surface_slope_deg=0., applied_horizontal_n=7500.,
                                  fee_horizontal_limit_n=capacity, yields_at_fixed_load=7500. >= capacity))
     # Compare actual solves at the same time in the identical command program.
     # The independently evolved tips can be at different depths in the two trials.

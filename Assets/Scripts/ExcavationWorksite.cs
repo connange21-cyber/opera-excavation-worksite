@@ -18,6 +18,9 @@ public sealed class ExcavationWorksite : MonoBehaviour
     [SerializeField] bool feeEnabled;
     public bool FeeEnabled => feeEnabled;
     public WorksiteFeeSoil Fee => Map ? Map.Soil.Fee : null;
+    internal WorksitePpoWorker PreviewWorker { get; set; }
+    internal double ExcavatedAtALitres => Map.VirtualGoal ? 0 : Map.Soil.TrainingInsideCutM3 * 1000d;
+    internal double NetFillAtBLitres => Map.VirtualGoal ? 0 : Map.Soil.TerrainFillVolume * 1000d;
     int feeEpisode;
     string feeSettingsJson;
     string manualStage;
@@ -77,13 +80,15 @@ public sealed class ExcavationWorksite : MonoBehaviour
     // Start a new physical episode; called exactly once, never between two skills of the same episode.
     public void BeginStage(int seed, string stage, int phase, bool manual = false,
         WorksiteFeeSoil.ManualMaterial manualMaterial = default) =>
-        StartStage(seed, stage, phase, manual, manual ? manualMaterial : default, feeEpisode);
+        StartStage(seed, stage, phase, manual, manualMaterial, feeEpisode);
 
     void StartStage(int seed, string stage, int phase, bool manual, WorksiteFeeSoil.ManualMaterial material, int materialEpisode)
     {
         if (!Map || !Rig) throw new InvalidOperationException("Wait for the worksite to start before creating a stage.");
         // Validate the material before resetting the current terrain or the excavator.
         var soil = feeEnabled ? new WorksiteFeeSoil(Map, seed, materialEpisode, feeSettingsJson, material) : null;
+        if (stage == "final" && !(soil?.UsesFinalLayout ?? false))
+            throw new InvalidOperationException("5-1 시연에는 학습 폴더의 fee-settings.json이 필요합니다.");
         feeEpisode = materialEpisode;
         keyboardControl = manual;
         manualStage = manual ? stage : null;
@@ -95,7 +100,7 @@ public sealed class ExcavationWorksite : MonoBehaviour
         ActiveLayoutSeed = seed;
         SetCommand(StraightDriveTraining.Brake, BucketPivotArea.Hold);
         AppliedDrive = StraightDriveTraining.Brake;
-        Map.ResetStageLayout(seed, stage, phase, feeEnabled);
+        Map.ResetStageLayout(seed, stage, phase, soil);
         Map.ResetMachine();
         Map.Soil.Fee = soil;
         BindManualBucketLoad(manual);
@@ -117,7 +122,8 @@ public sealed class ExcavationWorksite : MonoBehaviour
             throw new InvalidOperationException("Check mobile rig, Travel Target and bucket volume in the worksite scene.");
         ActiveLayoutSeed = layoutSeed != 0 ? layoutSeed : Guid.NewGuid().GetHashCode();
         Map.ResetTrialLayout(ActiveLayoutSeed);
-        Map.Soil.Fee = feeEnabled ? new WorksiteFeeSoil(Map, ActiveLayoutSeed, feeEpisode, feeSettingsJson) : null;
+        Map.Soil.Fee = feeEnabled ? new WorksiteFeeSoil(Map, ActiveLayoutSeed, feeEpisode, feeSettingsJson,
+            WorksiteFeeSoil.ManualMaterial.PreviewDefaults) : null;
         BindManualBucketLoad(keyboardControl);
         ResetObservationBaseline();
         // The first travel observation refers to this layout's cut zone. The marker can be moved later.
@@ -237,7 +243,8 @@ public sealed class ExcavationWorksite : MonoBehaviour
     void FixedUpdate()
     {
         if (!Rig) return;
-        Map.Soil.Fee?.BeginStep();
+        var soil = Map.Soil.Fee;
+        soil?.BeginStep();
         if (lastTarget != travelTarget.position) ResetPivotReference();
         pivot.Tick(Time.fixedDeltaTime, FeeEnabled && AppliedDrive >= BucketPivotArea.TrackLeft);
         if (travelPendingStop && driveCommand == StraightDriveTraining.Brake)
@@ -256,8 +263,10 @@ public sealed class ExcavationWorksite : MonoBehaviour
         if (drive != StraightDriveTraining.Brake) travelPendingStop = true;
         if (IsSwing(joint)) swingPendingStop = true;
         bool allowBrakeRelease = !separateTravelAndSwing || !travelPendingStop;
-        Rig.ApplyWorksiteCommand(drive, joint, Time.fixedDeltaTime, allowBrakeRelease);
-        Map.Soil.Fee?.ApplyTrackTurnAssist(Rig, drive);
+        Rig.ApplyWorksiteCommand(drive, joint, Time.fixedDeltaTime, allowBrakeRelease,
+            soil?.SwingRateDegS ?? BucketPivotArea.SwingRate,
+            soil?.TrackTurnRateRadS ?? BucketPivotArea.LegacyTrackTurnRateRadS);
+        soil?.ApplyTrackTurnAssist(Rig, drive);
         AppliedDrive = drive;
         if (!Application.isBatchMode && Time.unscaledTime >= nextDisplay)
         {
@@ -323,6 +332,26 @@ public sealed class ExcavationWorksite : MonoBehaviour
         }
     }
 
+    internal void ObserveFinalNavigation(float[] values, float remaining)
+    {
+        Observe(values, AppliedDrive, remaining);
+        var marker = TravelTarget;
+        var offset = Map.Machine.InverseTransformDirection(marker - Map.Tip.position) / 8f;
+        values[50] = offset.x;
+        values[51] = offset.y;
+        values[52] = offset.z;
+        Array.Clear(values, 53, 6);
+        Array.Clear(values, 60, FillGridOffset + 3 * GridSide * GridSide - 60);
+        var toLocal = Quaternion.Inverse(Quaternion.Euler(0f, Rig.Heading, 0f));
+        for (int i = 0; i < GridSide * GridSide; i++)
+        {
+            var p = marker + new Vector3(i % GridSide - 1.5f, 0f, i / GridSide - 1.5f) * (2.9f / GridSide);
+            var local = toLocal * (p - Rig.Chassis.position);
+            values[CutGridOffset + 3 * i] = local.x / 8f;
+            values[CutGridOffset + 3 * i + 1] = local.z / 8f;
+        }
+    }
+
     void UpdateDisplay()
     {
         payloadLitres = Map.Soil.TrainingPayloadM3() * 1000f;
@@ -336,6 +365,12 @@ public sealed class ExcavationWorksite : MonoBehaviour
         GUILayout.BeginArea(new Rect(12, 12, Mathf.Min(455f, Screen.width - 24f), Screen.height - 24f));
         GUILayout.BeginVertical(GUI.skin.box, GUILayout.ExpandHeight(false));
         GUILayout.Label($"버킷 {payloadLitres:F1} L    남은 절토 {cutLitres:F0} L    남은 성토 {fillLitres:F0} L");
+        if (PreviewWorker && PreviewWorker.PreviewStatistics is WorksitePreviewStatistics stats)
+        {
+            GUILayout.Label("시연  ·  날 접촉 평균 반력 / 보상 / A 굴착량 / B 순성토량");
+            GUILayout.Label(stats.CurrentText);
+            GUILayout.Label(stats.MeanText);
+        }
         if (CanEditManualSoil)
             GUILayout.Label($"누적 굴착량    A 안 {Map.Soil.TrainingInsideCutM3 * 1000:F1} L    A 밖 {Map.Soil.TrainingOutsideCutM3 * 1000:F1} L");
         if (keyboardControl)
@@ -352,8 +387,17 @@ public sealed class ExcavationWorksite : MonoBehaviour
         }
         if (Map.Soil.Fee is WorksiteFeeSoil f)
         {
-            GUILayout.Label($"FEE {f.ProfileName}   c {f.CohesionPa / 1000f:F2} kPa   φ {f.FrictionDeg:F1}°");
+            GUILayout.Label($"FEE {f.ProfileName}   γ {f.UnitWeightKnM3:F2} kN/m³   c {f.CohesionPa / 1000f:F2} kPa   φ {f.FrictionDeg:F1}°   δ {f.InterfaceFrictionRad:F3} rad");
             GUILayout.Label($"날 접촉 실측 {f.MeasuredForce.magnitude:F0} N   추가 전단 모델 {f.AddedShearN:F0} N");
+            if (!Map.VirtualGoal)
+            {
+                string rakeReference = f.HorizontalFailureReference ? "수평" : "지표";
+                GUILayout.Label(f.HasContactAngles
+                    ? $"날 각도 α ({rakeReference} 기준) {f.ContactRakeDeg:F1}°   지표 경사 {f.SurfaceSlopeDeg:+0.0;-0.0;0.0}°"
+                    : $"날 각도 α ({rakeReference} 기준) —   지표 경사 —");
+                if (f.HasContactAngles)
+                    GUILayout.Label($"Nγ {f.GravityFactor:F2}    Nc {f.CohesionFactor:F2}    Nq {f.SurchargeFactor:F2}    β {f.FailureAngleDeg:F1}°");
+            }
             GUILayout.Label($"절삭 방향 가용 {f.AvailableN:F0} N   파괴 필요 {f.RequiredN:F0} N");
             var j = Map.Joints;
             GUILayout.Label($"관절 토크 (kN·m)    붐 {j[0].driveForce[0] / 1000f:F1}    암 {j[1].driveForce[0] / 1000f:F1}    " +

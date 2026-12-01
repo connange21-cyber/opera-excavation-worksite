@@ -1,4 +1,4 @@
-"""Launch the numbered FEE notebooks using the project's installed Isaac runtime."""
+"""Launch the numbered FEE notebooks for Isaac and Unity."""
 
 from datetime import datetime
 import json
@@ -13,8 +13,9 @@ _isaac_python, _run_isaac, _policy_file = (_shared[k] for k in ("_isaac_python",
 RESULTS = ROOT / "UserSettings/WorksiteFEE"
 STAGES = {
     "1-1": "drive", "1-2": "drive", "2-1": "pivot",
-    "3-1": "move", **{f"4A-{i}": "scoop" for i in range(1, 6)}, "4B-1": "dump", "4B-2": "dump",
+    "3-1": "move", **{f"4A-{i}": "scoop" for i in range(1, 6)}, "4B-1": "dump", "5-1": "final",
 }
+FINAL_SOURCES = {"move": ("3-1", ("drive", "pivot")), "dump": ("4B-1", ("scoop",))}
 
 
 def _new_folder(parent):
@@ -30,11 +31,80 @@ def _settings_arg(path):
     return ["--fee-settings", str(path)]
 
 
+def _latest_final_child(stage):
+    step, dependencies = FINAL_SOURCES[stage]
+    folders = sorted((RESULTS / "runs" / step).glob("*/policy.bin"), reverse=True)
+    for policy in folders:
+        folder = policy.parent
+        if (folder / "fee-settings.json").is_file() and all(
+            (folder / "children" / name / "policy.bin").is_file() for name in dependencies
+        ):
+            numbered = []
+            for checkpoint in (folder / "checkpoints").glob("episode-*/policy.bin"):
+                episode = checkpoint.parent.name.removeprefix("episode-")
+                if episode.isdecimal():
+                    numbered.append((int(episode), checkpoint))
+            return max(numbered)[1] if numbered else policy
+    return None
+
+
+def run_unity_scoop(*, policy=None, additional_episodes=1000, workers=4, batch_size=16,
+                    seconds=120, speed=100, seed=42, save_every=100, eval_every=0, settings=None,
+                    rebuild=False):
+    """Fine-tune an Isaac or Unity FEE scoop policy in the Unity 4A-5 environment."""
+    source = _unity_scoop_source(policy)
+    return _run_unity_fee("scoop", 5, source, None, additional_episodes, workers, batch_size,
+                          seconds, speed, seed, save_every, eval_every, settings, rebuild)
+
+
+def _unity_scoop_source(policy):
+    isaac_runs = RESULTS / "runs/4A-5"
+    initialdir = isaac_runs if isaac_runs.is_dir() else ROOT / "Training/WorksiteFEE/Examples/scoop"
+    return _policy_file(policy, "4A-5 FEE scoop", initialdir=initialdir)
+
+
+def run_unity_dump(*, scoop_policy=None, policy=None, additional_episodes=1000, workers=4, batch_size=16,
+                   seconds=120, speed=100, seed=42, save_every=100, eval_every=0, settings=None,
+                   rebuild=False):
+    """Train a new FEE dump policy or continue it with a frozen 4A-5 scoop."""
+    source = _policy_file(policy, "4B-1 FEE dump") if policy is not None else None
+    # On resume the player can reuse children/scoop/policy.bin from the source run.
+    scoop = _unity_scoop_source(scoop_policy) if scoop_policy is not None or source is None else None
+    return _run_unity_fee("dump", 1, source, scoop, additional_episodes, workers, batch_size,
+                          seconds, speed, seed, save_every, eval_every, settings, rebuild)
+
+
+def _run_unity_fee(stage, phase, source, scoop, additional_episodes, workers, batch_size,
+                   seconds, speed, seed, save_every, eval_every, settings, rebuild):
+    command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "RemoteSigned",
+               "-File", str(ROOT / "Train-WorksitePPO.ps1"), "-Fee", "-Stage", stage, "-Phase", str(phase),
+               "-AdditionalEpisodes", str(additional_episodes),
+               "-Workers", str(workers), "-BatchSize", str(batch_size), "-EpisodeSeconds", str(seconds),
+               "-TimeScale", str(speed), "-Seed", str(seed), "-SaveEvery", str(save_every),
+               "-EvalEvery", str(eval_every)]
+    if source is not None:
+        command.extend(["-ResumeFrom", str(source)])
+    if scoop is not None:
+        command.extend(["-Scoop", str(scoop)])
+    if settings is not None:
+        command.extend(["-FeeSettings", str((ROOT / Path(settings).expanduser()).resolve(strict=True))])
+    if rebuild:
+        command.append("-Rebuild")
+    train_phase = run_path(str(ROOT / "Training/worksite_phase.py"))["train_phase"]
+    run_dir = train_phase(command)
+    if run_dir is None or not all((run_dir / name).is_file() for name in ("policy.bin", "episodes.csv", "fee-settings.json")):
+        raise RuntimeError(f"Unity 학습 결과를 확인하세요. 실행 폴더  {run_dir}")
+    print(f"Unity 학습 정책  {run_dir / 'policy.bin'}\n회차별 결과  {run_dir / 'episodes.csv'}", flush=True)
+    return run_dir
+
+
 def run_stage(*, step, mode="train", policy=None, children=None, envs=4, episodes=1000,
               save_every=100, seconds=60, seed=42, speed=100., preview_rounds=3, preview_speed=1.,
-              viewer=False, grains=32, settings=None, accept_eula=False, auto_advance=False):
+              preview_soil=None, viewer=False, grains=32, settings=None, accept_eula=False, auto_advance=False):
     if step in ("2-2", "2-3"):
         raise ValueError('FEE 2단계는 목적지 방향 정렬 한 단계입니다. STEP을 "2-1"로 설정하세요.')
+    if step == "4B-2":
+        raise ValueError('FEE 성토 단계가 통합되었습니다. STEP을 "4B-1"로 설정하세요. 기존 FEE dump .bin도 사용할 수 있습니다.')
     if step not in STAGES or mode not in ("train", "preview"):
         raise ValueError("STEP과 MODE를 확인하세요.")
     stage = STAGES[step]
@@ -50,6 +120,9 @@ def run_stage(*, step, mode="train", policy=None, children=None, envs=4, episode
                "--time-scale", str(preview_speed if preview else speed), "--seconds", str(seconds),
                "--save-every", str(save_every), "--seed", str(seed), "--grains", str(grains),
                "--receipt", str(receipt), *_settings_arg(settings)]
+    if preview and preview_soil is not None:
+        unit_weight, cohesion, friction = preview_soil
+        command.extend(["--preview-soil", str(unit_weight), str(cohesion), str(friction)])
     if curriculum:
         command.append("--auto-advance")
     if viewer or preview:
@@ -60,11 +133,17 @@ def run_stage(*, step, mode="train", policy=None, children=None, envs=4, episode
     if run and run.parent.name == "checkpoints":
         run = run.parent.parent
     children = children or {}
-    required = {"move": ("drive", "pivot"), "dump": ("scoop",)}.get(stage, ())
+    required = {"move": ("drive", "pivot"), "dump": ("scoop",), "final": ("move", "dump")}.get(stage, ())
     for child in required:
         explicit = children.get(child)
         if explicit or not (run and (run / "children" / child / "policy.bin").is_file()):
+            if stage == "final" and explicit is None:
+                explicit = _latest_final_child(child)
             command.extend([f"--{child}-policy", str(_policy_file(explicit, f"FEE {child}"))])
+    if stage == "final":
+        for child in ("drive", "pivot", "scoop"):
+            if children.get(child):
+                command.extend([f"--{child}-policy", str(_policy_file(children[child], f"FEE {child}"))])
     if not _run_isaac(command, accept_eula, console_path=folder / "isaac.log"):
         return None
     saved = json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file() else {}
@@ -81,6 +160,17 @@ def run_stage(*, step, mode="train", policy=None, children=None, envs=4, episode
         raise RuntimeError(f"이번 실행의 완료 기록을 확인할 수 없습니다. {folder / 'isaac.log'}")
     if preview:
         print(f"시연 {saved['completed']}판 중 성공 {saved['successes']}판", flush=True)
+        if "blade_contact_seconds" in saved:
+            force = saved.get("mean_blade_reaction_n")
+            value = "— (날과 흙의 접촉 없음)" if force is None else f"{force:,.1f} N"
+            print(f"날이 흙에 닿은 동안의 평균 반력  {value}")
+        labels = (("mean_episode_reward", "판당 평균 보상", "+.3f", "점"),
+                  ("mean_cut_a_l", "판당 평균 절토부 A 굴착량", ",.1f", " L"),
+                  ("mean_fill_b_l", "판당 평균 성토부 B 순성토량", "+,.1f", " L"))
+        for key, label, fmt, unit in labels:
+            if saved.get(key) is not None:
+                print(f"{label}  {saved[key]:{fmt}}{unit}")
+        print(f"시연 결과 파일  {receipt}", flush=True)
         return saved
     result = Path(saved["run_dir"])
     if not all((result / name).is_file() for name in ("policy.bin", "episodes.csv")):

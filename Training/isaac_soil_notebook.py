@@ -13,14 +13,14 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _policy_file(path, stage):
+def _policy_file(path, stage, initialdir=None):
     if not path:
         from tkinter import Tk, filedialog
 
         window = Tk()
         window.withdraw()
         try:
-            path = filedialog.askopenfilename(parent=window, initialdir=str(ROOT),
+            path = filedialog.askopenfilename(parent=window, initialdir=str(initialdir or ROOT),
                                              title=f"{stage} 정책 선택", filetypes=[("Worksite 정책", "*.bin")])
         finally:
             window.destroy()

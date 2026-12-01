@@ -1,26 +1,61 @@
 """Unilateral contact between loose PhysX spheres and the uncut elevated raster."""
 import torch
 
-from Experiments.IsaacPivot.soil_task_model import CELL_SIZE_M, LOW_XY_M
+from Experiments.IsaacPivot.soil_task_model import CELL_SIZE_M
 
 
-def surface_contact(height, xyz, radius):
-    """Sample the bilinear patch tangent plane and the sphere-to-plane signed distance."""
+class GrainMassProperties:
+    """Update only the rigid clods in reset lanes, retaining each shape's inertia per kg."""
+
+    def __init__(self, collection):
+        self.view = collection.root_physx_view
+        self.masses = self.view.get_masses().clone()
+        self.inertias = self.view.get_inertias().clone()
+        self.inertia_per_kg = self.inertias / self.masses
+        body_ids = torch.arange(self.view.count, dtype=torch.int32, device=self.masses.device)
+        self.lane_body_ids = collection.reshape_view_to_data(body_ids[:, None]).squeeze(-1)
+
+    def set_lanes(self, lanes, mass_per_grain):
+        ids = self.lane_body_ids[torch.as_tensor(lanes, dtype=torch.long, device=self.masses.device)]
+        if not ids.numel():
+            return
+        values = torch.as_tensor(mass_per_grain, device=self.masses.device, dtype=self.masses.dtype)
+        values = values[:, None].expand_as(ids).reshape(-1, 1)
+        selected = ids.flatten()
+        self.masses[selected] = values
+        self.inertias[selected] = self.inertia_per_kg[selected] * values
+        self.view.set_masses(self.masses, selected)
+        self.view.set_inertias(self.inertias, selected)
+
+
+def height_and_gradient(height, xyz):
+    """Current bilinear surface and (dz/dx, dz/dy) at (E,3) or (E,K,3) points."""
     size = height.shape[-1]
-    cell = ((xyz[..., :2] - LOW_XY_M) / CELL_SIZE_M - .5).nan_to_num().clamp(0, size - 1)
+    raw = xyz[..., :2] / CELL_SIZE_M + size / 2 - .5
+    cell = raw.nan_to_num().clamp(0, size - 1)
     lo = cell.long().clamp_max(size - 2)
     fx, fy = (cell - lo).unbind(-1)
     i, j = lo.unbind(-1)
-    lanes = torch.arange(len(height), device=height.device)[:, None]
+    lanes = torch.arange(len(height), device=height.device)
+    if xyz.ndim == 3:
+        lanes = lanes[:, None]
     h00, h10 = height[lanes, i, j], height[lanes, i + 1, j]
     h01, h11 = height[lanes, i, j + 1], height[lanes, i + 1, j + 1]
     level = torch.lerp(torch.lerp(h00, h10, fx), torch.lerp(h01, h11, fx), fy)
     dx = torch.lerp(h10 - h00, h11 - h01, fy) / CELL_SIZE_M
     dy = torch.lerp(h01 - h00, h11 - h10, fx) / CELL_SIZE_M
-    normal = torch.nn.functional.normalize(torch.stack((-dx, -dy, torch.ones_like(dx)), dim=-1), dim=-1)
+    gradient = torch.stack((dx, dy), dim=-1)
+    return level, torch.where((raw >= 0) & (raw <= size - 1), gradient, 0.)
+
+
+def surface_contact(height, xyz, radius):
+    """Sample the bilinear patch tangent plane and the sphere-to-plane signed distance."""
+    level, gradient = height_and_gradient(height, xyz)
+    normal = torch.nn.functional.normalize(torch.cat((-gradient, torch.ones_like(level)[..., None]), dim=-1), dim=-1)
     gap = (xyz[..., 2] - level) * normal[..., 2] - radius
     # PhysX already supports the flat roadbed. Pits in the raster do not cut that collider.
-    in_bounds = ((xyz[..., :2] >= LOW_XY_M) & (xyz[..., :2] < LOW_XY_M + size * CELL_SIZE_M)).all(-1)
+    half_width = height.shape[-1] * CELL_SIZE_M / 2
+    in_bounds = ((xyz[..., :2] >= -half_width) & (xyz[..., :2] < half_width)).all(-1)
     raised = (level > .001) & in_bounds
     return normal, gap, raised
 

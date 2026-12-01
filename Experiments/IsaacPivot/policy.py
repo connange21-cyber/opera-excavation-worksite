@@ -21,6 +21,8 @@ STAGE_FORMATS = {
 FEE_OBSERVATIONS = 165
 FEE_FORMATS = {stage: (0x46574540 + index, 2 if stage == "move" else 29)
                for index, stage in enumerate(("drive", "pivot", "move", "scoop", "dump"))}
+FINAL_OBSERVATIONS = FEE_OBSERVATIONS + 4
+FEE_FORMATS["final"] = (0x46574545, 2)
 HEADER = struct.Struct("<4iIi")
 HIDDEN_FLOATS = HIDDEN * (OBSERVATIONS + 1)
 PARAMETERS = HIDDEN_FLOATS + (ACTIONS + 1) * (HIDDEN + 1)
@@ -32,11 +34,13 @@ class WorksitePolicy(nn.Module):
 
     def __init__(self, stage, *, fee=False):
         super().__init__()
-        if stage not in STAGE_FORMATS:
+        formats = FEE_FORMATS if fee else STAGE_FORMATS
+        if stage not in formats:
             raise ValueError(f"Unknown Worksite policy stage: {stage}")
         self.stage = stage
-        self.magic, self.action_count = (FEE_FORMATS if fee else STAGE_FORMATS)[stage]
-        self.hidden = nn.Linear(FEE_OBSERVATIONS if fee else OBSERVATIONS, HIDDEN)
+        self.magic, self.action_count = formats[stage]
+        inputs = FINAL_OBSERVATIONS if stage == "final" else FEE_OBSERVATIONS if fee else OBSERVATIONS
+        self.hidden = nn.Linear(inputs, HIDDEN)
         self.output = nn.Linear(HIDDEN, self.action_count + 1)
         # Fresh Unity policies start with equal probability for every action.
         nn.init.xavier_uniform_(self.hidden.weight)
@@ -72,7 +76,7 @@ def load_unity(path, policy):
         raise ValueError(f"Legacy Worksite v1 drive checkpoint (3 actions): {path}. "
                          "Select a Unity Worksite v3 drive checkpoint (158 inputs, 27 actions).")
     if (magic, inputs, actions) != (policy.magic, policy.hidden.in_features, policy.action_count):
-        version = "FEE" if policy.hidden.in_features == FEE_OBSERVATIONS else "v3"
+        version = "FEE" if policy.magic in {magic for magic, _ in FEE_FORMATS.values()} else "v3"
         raise ValueError(f"Expected Worksite {version} {policy.stage} ({policy.hidden.in_features} inputs, "
                          f"{policy.action_count} actions): {path}")
     if len(data) != size:

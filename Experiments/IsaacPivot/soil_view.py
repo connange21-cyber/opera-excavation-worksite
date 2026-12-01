@@ -6,7 +6,6 @@ import numpy as np
 from pxr import Gf, UsdGeom, Vt
 
 from isaaclab.utils.math import quat_apply
-from .soil_task_model import BOX_WIDTH
 
 
 class WorksiteSoilView:
@@ -52,7 +51,7 @@ class WorksiteSoilView:
             line.SetWidthsInterpolation(UsdGeom.Tokens.constant)
             line.CreateDisplayColorAttr([Gf.Vec3f(*color)])
             self.outlines.append(line)
-        corners = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]], dtype=np.float32) * (BOX_WIDTH / 2)
+        corners = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]], dtype=np.float32) * (soil.box_width / 2)
         self.ring = np.concatenate([np.linspace(p, q, 16, endpoint=False)
                                     for p, q in zip(corners, np.roll(corners, -1, axis=0))])
         self.zone_centers = None

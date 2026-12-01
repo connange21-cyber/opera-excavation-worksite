@@ -7,13 +7,14 @@ public sealed class DigOnlyPpoPolicy
 {
     const int Hidden = 24, Epochs = 4;
     const int LegacyOutputs = DigFillPolicy.ActionCount + 1;
-    const float Gamma = .99f, Lambda = .95f, Clip = .5f, Rate = .003f;
+    const float Gamma = .99f, Lambda = .95f;
     const int Magic = 0x31505044;
     const int BucketPivotMagic = 0x31564950; // PIV1, including the pivot action-space size
     const int GroundNavigationMagic = 0x3156414E; // NAV1
     const int PivotDriveManagerMagic = 0x3152474D; // MGR1 (38 inputs, drive/pivot)
     const int WorksiteMagic = 0x33535740; // v3 has a distinct signature even for the two-option manager.
     readonly int inputs, stride, outputStart, outputCount, actionCount, checkpointMagic;
+    readonly float learningRate, clipEpsilon;
     readonly float[] weights, gradient, first, second;
     readonly float[] hidden = new float[Hidden], probabilities;
     uint rng;
@@ -41,12 +42,18 @@ public sealed class DigOnlyPpoPolicy
     public static DigOnlyPpoPolicy CreatePivotDriveManager(int observationCount, int seed, int actionCount) =>
         new DigOnlyPpoPolicy(observationCount, seed, actionCount, PivotDriveManagerMagic);
 
-    public static DigOnlyPpoPolicy CreateWorksite(string stage, int seed) =>
-        new DigOnlyPpoPolicy(WorksiteJob.Inputs, seed, WorksiteJob.Actions(stage),
-                             WorksiteMagic + WorksiteJob.StageIndex(stage));
+    public static DigOnlyPpoPolicy CreateWorksite(string stage, int seed, bool fee = false)
+    {
+        int index = WorksiteJob.StageIndex(stage);
+        return fee
+            ? new DigOnlyPpoPolicy(WorksiteFeeSoil.Inputs, seed, index == WorksiteJob.MoveIndex ? 2 : WorksiteFeeSoil.PrimitiveActions,
+                                   WorksiteFeeSoil.Magic + index)
+            : new DigOnlyPpoPolicy(WorksiteJob.Inputs, seed, WorksiteJob.Actions(stage), WorksiteMagic + index);
+    }
 
     public static DigOnlyPpoPolicy LoadWorksite(string path, string stage, bool fee = false)
     {
+        if (fee && stage == "final") return Load(path, FinalInputs, 2, FinalMagic);
         int index = WorksiteJob.StageIndex(stage);
         return fee
             ? Load(path, WorksiteFeeSoil.Inputs, index == WorksiteJob.MoveIndex ? 2 : WorksiteFeeSoil.PrimitiveActions,
@@ -57,12 +64,18 @@ public sealed class DigOnlyPpoPolicy
     // Identical snapshot weights, independent exploration for each episode in the worker pool.
     public void SetSamplingSeed(int seed) => rng = seed == 0 ? 1u : unchecked((uint)seed);
 
-    bool IsFee => checkpointMagic >= WorksiteFeeSoil.Magic && checkpointMagic < WorksiteFeeSoil.Magic + WorksiteJob.Stages.Length;
+    public const int FinalInputs = WorksiteFeeSoil.Inputs + 4;
+    const int FinalMagic = WorksiteFeeSoil.Magic + 5;
+    bool IsFee => checkpointMagic == FinalMagic ||
+        (checkpointMagic >= WorksiteFeeSoil.Magic && checkpointMagic < WorksiteFeeSoil.Magic + WorksiteJob.Stages.Length);
     bool IsWorksite => IsFee || (checkpointMagic >= WorksiteMagic && checkpointMagic < WorksiteMagic + WorksiteJob.Stages.Length);
 
     DigOnlyPpoPolicy(int inputs, int seed, int actionCount, int checkpointMagic)
     {
         this.checkpointMagic = checkpointMagic;
+        // Match the Isaac FEE learning rate and probability-ratio clip during Unity fine-tuning.
+        learningRate = IsFee ? .0001f : .003f;
+        clipEpsilon = IsFee ? .2f : .5f;
         outputCount = IsWorksite || checkpointMagic == GroundNavigationMagic || checkpointMagic == PivotDriveManagerMagic
             ? actionCount + 1 : LegacyOutputs;
         if (actionCount < 2 || actionCount >= outputCount) throw new ArgumentOutOfRangeException(nameof(actionCount));
@@ -214,7 +227,7 @@ public sealed class DigOnlyPpoPolicy
     {
         float value = Forward(step.Observation);
         float ratio = (float)Math.Exp(Math.Max(-20, Math.Min(20, LogProbability(step.Action) - step.LogProbability)));
-        bool clipped = advantage >= 0 ? ratio > 1 + Clip : ratio < 1 - Clip;
+        bool clipped = advantage >= 0 ? ratio > 1 + clipEpsilon : ratio < 1 - clipEpsilon;
         float actor = clipped ? 0 : ratio * advantage;
         float critic = .5f * (step.Return - value);
         int valueRow = Output(outputCount - 1);
@@ -242,7 +255,7 @@ public sealed class DigOnlyPpoPolicy
     void Update(int count)
     {
         steps++;
-        float rate = (float)(Rate * Math.Sqrt(1 - Math.Pow(.999, steps)) / (1 - Math.Pow(.9, steps)));
+        float rate = (float)(learningRate * Math.Sqrt(1 - Math.Pow(.999, steps)) / (1 - Math.Pow(.9, steps)));
         for (int i = 0; i < weights.Length; i++)
         {
             float g = gradient[i] / count;
@@ -309,7 +322,8 @@ public sealed class DigOnlyPpoPolicy
         long expectedLength = (hasActionCount ? 6L : 5L) * sizeof(int) + 3L * sizeof(float) * policy.weights.Length;
         if (reader.BaseStream.Length != expectedLength || reader.ReadInt32() != expectedMagic ||
             reader.ReadInt32() != observationCount)
-            throw new InvalidDataException(policy.IsFee ? $"Expected an FEE '{WorksiteJob.Stages[expectedMagic - WorksiteFeeSoil.Magic]}' checkpoint with {observationCount} inputs and {actionCount} actions."
+            throw new InvalidDataException(expectedMagic == FinalMagic ? "Expected a 5-1 FEE checkpoint with 169 inputs and two skills."
+                : policy.IsFee ? $"Expected an FEE '{WorksiteJob.Stages[expectedMagic - WorksiteFeeSoil.Magic]}' checkpoint with {observationCount} inputs and {actionCount} actions."
                 : policy.IsWorksite ? $"Expected a version3 '{WorksiteJob.Stages[expectedMagic - WorksiteMagic]}' checkpoint with {observationCount} inputs and {actionCount} actions."
                 : expectedMagic == PivotDriveManagerMagic ? "Expected a drive/pivot manager PPO checkpoint (MGR1)."
                 : expectedMagic == GroundNavigationMagic ? "Expected a unified navigation PPO checkpoint (NAV1)."

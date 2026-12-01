@@ -1,3 +1,5 @@
+import io
+from contextlib import redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -7,10 +9,23 @@ import unittest
 import torch
 
 from Experiments.IsaacPivot.policy import HEADER, WorksitePolicy, load_unity, save_unity
+from Experiments.IsaacPivot.train import arguments
 from .rig import state_tail
 
 
 class FeePolicyContract(unittest.TestCase):
+    def test_merged_dump_step_loads_existing_policy_and_bundled_scoop(self):
+        with TemporaryDirectory() as tmp:
+            run = Path(tmp) / "4B-2" / "prior-run"
+            old_dump = save_unity(run / "checkpoints/episode-20/policy.bin", WorksitePolicy("dump", fee=True), 20)
+            scoop = save_unity(run / "children/scoop/policy.bin", WorksitePolicy("scoop", fee=True), 15)
+            for mode in ("--resume", "--preview"):
+                args = arguments(["--fee", "--step", "4B-1", mode, str(old_dump)])
+                self.assertEqual((args.stage, args.phase, args.scoop_policy), ("dump", 1, scoop))
+            with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
+                arguments(["--fee", "--step", "4B-2", "--preview", str(old_dump)])
+            self.assertIn("--step 4B-1", error.getvalue())
+
     def test_unity_round_trip_for_all_five_stages(self):
         with TemporaryDirectory() as tmp:
             for index, stage in enumerate(("drive", "pivot", "move", "scoop", "dump")):

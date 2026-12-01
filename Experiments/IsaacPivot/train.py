@@ -36,10 +36,20 @@ STEPS = {
     "4A-1": ("scoop", 1, "align"), "4A-2": ("scoop", 2, "cut"), "4A-3": ("scoop", 3, "load"),
     "4A-4": ("scoop", 4, "lift"), "4A-5": ("scoop", 5, "hold"),
     "4B-1": ("dump", 1, "deposit"), "4B-2": ("dump", 2, "deliver"),
+    "5-1": ("final", 1, "move_and_earthwork"),
 }
-CHILDREN = {"move": ("drive", "pivot"), "dump": ("scoop",)}
+CHILDREN = {"move": ("drive", "pivot"), "dump": ("scoop",),
+            "final": ("move", "dump", "drive", "pivot", "scoop")}
+SOIL_STAGES = ("scoop", "dump", "final")
 SOIL_METRICS = ("cut_m3", "payload_a_m3", "deposited_a_m3", "start_dump_load_m3", "phase_score")
+FEE_DUMP_METRICS = ("dump_approach_reward", "peak_dump_entry_load_m3")
 FEE_MOUND_METRICS = ("initial_mound_height_m", "initial_mound_volume_m3")
+FINAL_METRICS = ("move_seconds", "earthwork_seconds", "handoffs")
+
+
+def policy_run(path):
+    folder = path.expanduser().resolve().parent
+    return folder.parent.parent if folder.parent.name == "checkpoints" else folder
 
 
 class ScoopMastery:
@@ -106,7 +116,10 @@ def make_task(world, args, run_dir=None):
         task = DriveTask(*task_args, phase=args.phase)
     elif args.stage == "move":
         task = MoveTask(*task_args, experts["drive"], experts["pivot"])
-    elif args.stage in ("scoop", "dump"):
+    elif args.stage == "final":
+        from Experiments.WorksiteFEE.final_task import FeeFinal
+        task = FeeFinal(*task_args, experts)
+    elif args.stage in SOIL_STAGES:
         task = SoilTask(*task_args, stage=args.stage, phase=args.phase, scoop_policy=experts.get("scoop"))
     else:
         world.separate_travel_and_swing = True
@@ -117,7 +130,7 @@ def make_task(world, args, run_dir=None):
 
 
 @torch.no_grad()
-def preview(world, args):
+def preview(world, args, *, result=None):
     """Use the same greedy actor rule as Unity's preview, with fixed policy weights."""
     policy = read_expert(args.stage, args.preview, args.device, fee=getattr(args, "fee", False))
     task = make_task(world, args)
@@ -125,9 +138,18 @@ def preview(world, args):
     unstarted = args.episodes - count
     obs = task.reset(count)
     completed = successes = 0
+    stats = getattr(world, "preview_metrics", None)
+    panel = getattr(world, "load_panel", None) if stats is not None else None
+    if panel is not None:
+        stats.update_panel(panel, args.episodes, task, torch.zeros_like(task.active))
+    next_panel_update = 0.
     last_option = None
     label = f"{args.step} simple turn" if args.simple_turn_test else args.step
     print(f"Isaac preview {label} | {args.preview} | {args.episodes} episodes", flush=True)
+    if getattr(args, "preview_soil", None) is not None:
+        unit_weight, cohesion, friction = args.preview_soil
+        print(f"Fixed preview soil | unit weight {unit_weight:g} kN/m³ | cohesion {cohesion:g} kPa "
+              f"| friction angle {friction:g} deg", flush=True)
     while completed < args.episodes:
         valid = getattr(task, "learning_mask", task.active)[:, None]
         inputs = torch.where(valid, obs, 0.0)
@@ -135,12 +157,14 @@ def preview(world, args):
             raise RuntimeError("Non-finite observation during policy playback.")
         logits, _ = policy(inputs)
         actions = logits.argmax(dim=1)
-        if args.stage == "move" and args.envs == 1 and task.active[0].item():
+        if args.stage in ("move", "final") and args.envs == 1 and task.active[0].item():
             option = actions[0].item()
-            if option != last_option:
+            expert = ("drive", "pivot")[option] if args.stage == "move" else (
+                "move" if option == 0 else "scoop" if task.needs_scoop[0].item() else "dump")
+            if expert != last_option:
                 print(f"preview {completed + 1} | {task.time[0].item():.2f}s | "
-                      f"expert {('drive', 'pivot')[option]}", flush=True)
-                last_option = option
+                      f"expert {expert}", flush=True)
+                last_option = expert
         obs, _, done = task.step(actions)
         finished = done.nonzero().flatten()
         if finished.numel():
@@ -150,7 +174,7 @@ def preview(world, args):
                 signals.extend((task.initial, task.error, task.heading_hold_s))
             elif args.simple_turn_test:
                 signals.extend((task.error, task.turn_stop_seconds, task.teeth_contact_seconds))
-            elif args.stage in ("scoop", "dump"):
+            elif args.stage in SOIL_STAGES:
                 signals.extend((task.end_codes, task.cut_m3, task.payload_a_m3, task.deposited_a_m3))
             metrics = torch.stack(signals, dim=1)[finished]
             for success, unstable, reward, elapsed, *extra in metrics.tolist():
@@ -165,17 +189,34 @@ def preview(world, args):
                 elif args.simple_turn_test:
                     error, stopped, teeth = extra
                     detail = f" | error {error:.3f} deg | aligned stop {stopped:.2f}s | teeth {teeth:.2f}s"
-                elif args.stage in ("scoop", "dump"):
+                elif args.stage in SOIL_STAGES:
                     code, cut, load, delivered = extra
                     end = task.end_names[int(code)]
-                    detail = f" | A cut {1000*cut:.1f} L | A in bucket {1000*load:.1f} L | A in B {1000*delivered:.1f} L"
+                    detail = f" | A net cut {1000*cut:.1f} L | A in bucket {1000*load:.1f} L | A in B {1000*delivered:.1f} L"
                 print(f"preview {completed}/{args.episodes} | {end} | reward {reward:+.3f} | {elapsed:.2f}s{detail}",
                       flush=True)
+            if stats is not None:
+                stats.finish(finished, task)
+                means = stats.summary()
+                force = means["mean_blade_reaction_n"]
+                force_label = f"{force:,.1f} N" if force is not None else "-- N"
+                print(f"Preview means ({completed}/{args.episodes}) | blade reaction during soil contact {force_label} "
+                      f"({means['blade_contact_seconds']:.2f} s contact) | reward {means['mean_episode_reward']:+.3f} | "
+                      f"A gross cut {means['mean_cut_a_l']:,.2f} L | B net fill {means['mean_fill_b_l']:+,.2f} L",
+                      flush=True)
+        if panel is not None and (finished.numel() or perf_counter() >= next_panel_update):
+            stats.update_panel(panel, args.episodes, task, done)
+            next_panel_update = perf_counter() + .1
+            if completed == args.episodes:
+                world.sim.render()
+        if finished.numel():
             restarting = min(unstarted, finished.numel())
             if restarting:
                 obs = task.reset_lanes(finished[:restarting])
                 unstarted -= restarting
     print(f"preview {args.step} | successes {successes}/{completed}", flush=True)
+    if stats is not None and result is not None:
+        result.update(stats.summary())
     return completed, successes
 
 
@@ -239,7 +280,7 @@ def train(world, args, *, mastery=None):
         physics_dt=0.02,
         decision_dt=task.decision_dt,
         terrain=("volume-conserving soil heightfield over rigid ground"
-                 if args.stage in ("scoop", "dump") else "rigid flat"),
+                 if args.stage in SOIL_STAGES else "rigid flat"),
         torch_version=str(torch.__version__),
     )
     if args.simple_turn_test:
@@ -250,7 +291,7 @@ def train(world, args, *, mastery=None):
             teeth_contact_penalty_per_s=SIMPLE_TURN_TEETH_COST_PER_SECOND,
         )
     if fee:
-        cfg.update(observations=165, actions=policy.action_count, terrain=(
+        cfg.update(observations=policy.hidden.in_features, actions=policy.action_count, terrain=(
             "FEE height grid and physical rigid grains over a flat roadbed" if world.grain_count else "rigid flat"),
             material_seed=args.seed, first_material_episode=world.next_material_episode)
         (out / "fee-settings.json").write_text(json.dumps(world.settings, indent=2), encoding="utf-8")
@@ -261,6 +302,18 @@ def train(world, args, *, mastery=None):
                                                                "max(initial_abs_error, tolerance_deg)",
                                                progress_scale=1.0, undefined_bearing="skip and keep last valid error",
                                                success_reward=1.0, required_hold_s=FEE_HEADING_HOLD_SECONDS)
+        if args.stage == "dump":
+            from .soil_task import DUMP_SUCCESS_FRACTION
+            cfg["dump_rules"] = dict(progress_reward="change in fraction of handoff A load retained in B",
+                                     approach_reward="new closest horizontal blade-tip distance to the B footprint, "
+                                                     "as a fraction of handoff distance weighted by remaining A load fraction",
+                                     approach_reward_max=task.dump_approach_scale,
+                                     success_fraction=DUMP_SUCCESS_FRACTION,
+                                     success_reward=task.dump_success_bonuses[task.phase])
+        if args.stage == "final":
+            cfg["final_rules"] = dict(options=["move", "earthwork"], child_policies_frozen=True,
+                                      map_side_m=64., zone_min_gap_m=world.settings["zone_min_gap_m"],
+                                      success="at least 70% of the first qualifying A load remains in B")
     (out / "settings.json").write_text(json.dumps(cfg, indent=2, default=str), encoding="utf-8")
     label = f"{args.step} simple turn" if args.simple_turn_test else args.step
     print(
@@ -275,15 +328,19 @@ def train(world, args, *, mastery=None):
     with (out / "episodes.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
         extra_columns = ()
-        mound_columns = FEE_MOUND_METRICS if fee and args.stage in ("scoop", "dump") else ()
+        mound_columns = FEE_MOUND_METRICS if fee and args.stage in SOIL_STAGES else ()
         if args.stage in ("drive", "move"):
             extra_columns = ("initial_distance_m", "distance_m")
         elif getattr(task, "heading_align", False):
             extra_columns = ("heading_hold_s",)
         elif args.simple_turn_test:
             extra_columns = ("teeth_contact_s", "turn_stop_s")
-        elif args.stage in ("scoop", "dump"):
+        elif args.stage in SOIL_STAGES:
             extra_columns = SOIL_METRICS
+            if fee and args.stage == "dump":
+                extra_columns += FEE_DUMP_METRICS
+            if args.stage == "final":
+                extra_columns += FINAL_METRICS
         writer.writerow(
             (
                 "episode",
@@ -295,9 +352,10 @@ def train(world, args, *, mastery=None):
                 "pivot_supported_turn_deg",
                 "elapsed_s",
                 "updates",
-            ) + extra_columns + (("material_seed", "material_episode", "soil_profile", "cohesion_pa", "phi_deg",
+            ) + extra_columns + (("material_seed", "material_episode", "soil_profile", "cohesion_pa", "phi_deg", "delta_rad",
                                   "peak_abs_boom_nm", "peak_abs_arm_nm", "peak_abs_bucket_nm", "peak_abs_swing_nm",
                                   "peak_blade_force_n", "yield_ticks", "grains_released") if fee else ()) + mound_columns
+            + (("unit_weight_kn_m3",) if fee else ())
         )
         handle.flush()
         obs = task.reset(initial_count)
@@ -335,9 +393,9 @@ def train(world, args, *, mastery=None):
                     signals.append(task.heading_hold_s)
                 elif args.simple_turn_test:
                     signals.extend((task.teeth_contact_seconds, task.turn_stop_seconds))
-                elif args.stage in ("scoop", "dump"):
+                elif args.stage in SOIL_STAGES:
                     signals.append(task.end_codes)
-                    signals.extend(getattr(task, name) for name in SOIL_METRICS)
+                    signals.extend(getattr(task, name) for name in extra_columns)
                 stats = torch.stack(signals, dim=1)[finished].tolist()
                 if fee:
                     emitted = task.soil.spawned_count if world.grain_count else torch.zeros_like(world.yield_ticks)
@@ -348,7 +406,7 @@ def train(world, args, *, mastery=None):
                 for lane, (reward_sum, success, unstable, initial, error, turn, elapsed, *extra) in zip(finished.tolist(), stats):
                     completed += 1
                     reason = task.success_reason if success else ("unstable" if unstable else "timeout")
-                    if args.stage in ("scoop", "dump"):
+                    if args.stage in SOIL_STAGES:
                         code, *extra = extra
                         reason = task.end_names[int(code)]
                         if mastery is not None:
@@ -356,9 +414,10 @@ def train(world, args, *, mastery=None):
                     if fee:
                         material = world.materials[lane]
                         extra.extend((args.seed, world.material_episodes[lane], material.profile,
-                                      material.cohesion_pa, material.friction_deg))
+                                      material.cohesion_pa, material.friction_deg, material.interface_friction_rad))
                         loads = loads_by_lane[lane]
                         extra.extend((*loads[:5], int(loads[5]), int(loads[6]), *loads[7:]))
+                        extra.append(material.density_kg_m3 * world.settings["gravity_m_s2"] / 1000.)
                     writer.writerow((completed, reward_sum, int(success), reason, initial, error,
                                      turn, elapsed, updates, *extra))
                 handle.flush()
@@ -447,11 +506,15 @@ def arguments(argv=None):
     parser.add_argument("--time-scale", type=float, help="Target simulated seconds per wall second (fixed physics step)")
     parser.add_argument("--envs", type=int, default=2)
     parser.add_argument("--episodes", type=int, default=1000, help="Additional episodes (per-stage cap with --auto-advance)")
-    parser.add_argument("--step", choices=STEPS, help="Unity Worksite phase (default FEE 2-1, legacy 2-2)")
+    parser.add_argument("--step", choices=STEPS,
+                        help="Worksite phase (default FEE 2-1, legacy 2-2). FEE dump uses 4B-1.")
     parser.add_argument("--fee", action="store_true", help="Use the FEE soil, 165-input sensors and track turns.")
     parser.add_argument("--auto-advance", action="store_true",
                         help="Train FEE scoop phases through 4A-5, advancing at 96 full-score successes in the last 100.")
     parser.add_argument("--fee-settings", type=Path, help="Explicit FEE JSON settings or soil override")
+    parser.add_argument("--preview-soil", nargs=3, type=float,
+                        metavar=("UNIT_WEIGHT_KN_M3", "COHESION_KPA", "FRICTION_DEG"),
+                        help="Hold these three soil properties fixed throughout FEE excavation playback")
     parser.add_argument("--grains", type=int, default=32, help="Physical grain slots per digging environment")
     parser.add_argument("--receipt", type=Path, help="Write completed run information for an enclosing notebook.")
     parser.add_argument("--simple-turn-test", action="store_true",
@@ -462,6 +525,8 @@ def arguments(argv=None):
     parser.add_argument("--drive-policy", type=Path, help="Frozen drive child for 3-1")
     parser.add_argument("--pivot-policy", type=Path, help="Frozen pivot child for 3-1")
     parser.add_argument("--scoop-policy", type=Path, help="Frozen 4A scoop policy that prepares a load for 4B")
+    parser.add_argument("--move-policy", type=Path, help="Frozen 3-1 navigation policy for 5-1")
+    parser.add_argument("--dump-policy", type=Path, help="Frozen 4B-1 dump policy for 5-1")
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--goal", help="Pivot turn/land: medium, near, native, unity (baseline), or signed degrees")
     parser.add_argument("--device", default="cuda:0")
@@ -480,13 +545,27 @@ def arguments(argv=None):
         args.step = "2-1" if args.fee else "2-2"
     if args.fee and args.step in ("2-2", "2-3"):
         parser.error("FEE pivot uses a single step: --step 2-1 (heading_align).")
+    if args.fee and args.step == "4B-2":
+        parser.error("FEE dump uses --step 4B-1. Existing FEE dump policies can be used with this step.")
+    if args.step == "5-1" and not args.fee:
+        parser.error("Step 5-1 requires --fee.")
     if args.receipt and args.receipt.exists():
         parser.error(f"Receipt already exists: {args.receipt}")
     if args.fee_settings and not args.fee:
         parser.error("--fee-settings requires --fee")
-    if args.fee and args.step.startswith("4") and args.grains < 18:
+    if args.fee and (args.step.startswith("4") or args.step == "5-1") and args.grains < 18:
         parser.error("A 75 L bucket needs at least 18 grain slots at r=0.1 m")
     args.stage, args.phase, _ = STEPS[args.step]
+    soil_preview = args.fee and args.preview is not None and args.stage in SOIL_STAGES
+    if args.preview_soil is not None and not soil_preview:
+        parser.error("--preview-soil requires --fee --preview in an earthwork stage")
+    if soil_preview:
+        if args.preview_soil is None:
+            args.preview_soil = (19., 30., 30.)
+        unit_weight, cohesion, friction = args.preview_soil
+        if not (all(math.isfinite(v) for v in args.preview_soil)
+                and unit_weight > 0 and cohesion >= 0 and 0 <= friction < 90):
+            parser.error("Preview soil needs finite unit weight > 0 kN/m³, cohesion >= 0 kPa and friction in [0, 90) degrees")
     if args.auto_advance and (not args.fee or args.stage != "scoop" or args.preview):
         parser.error("--auto-advance requires FEE 4A-1 through 4A-5 in training mode")
     if args.simple_turn_test and args.step != "2-2":
@@ -498,28 +577,47 @@ def arguments(argv=None):
     if args.goal is None:
         args.goal = "native" if fee_heading else ("medium" if pivot_goal else "unity")
     required = CHILDREN.get(args.stage, ())
+    replaced = set()
+    if args.stage == "final":
+        if args.move_policy is not None:
+            replaced.update(CHILDREN["move"])
+        if args.dump_policy is not None:
+            replaced.update(CHILDREN["dump"])
     source = args.preview or args.resume
     explicit_fee_settings = args.fee_settings is not None
     if args.fee and source and args.fee_settings is None:
-        run = source.expanduser().resolve().parent
-        if run.parent.name == "checkpoints":
-            run = run.parent.parent
+        run = policy_run(source)
         if (run / "fee-settings.json").is_file():
             args.fee_settings = run / "fee-settings.json"
+    args.fee_refresh_motion = bool(args.fee and args.resume and not args.preview and not explicit_fee_settings)
     if (args.fee and args.stage in ("scoop", "dump") and not explicit_fee_settings
             and (args.preview is None or args.fee_settings is None)):
         from Experiments.WorksiteFEE.fee_model import TRAINING_SOIL_PRESET
         args.fee_training_preset = TRAINING_SOIL_PRESET
     if source and required:
-        folder = source.expanduser().resolve().parent
-        if folder.parent.name == "checkpoints":
-            folder = folder.parent.parent
+        folder = policy_run(source)
         for child in required:
             field = child + "_policy"
             bundled = folder / "children" / child / "policy.bin"
-            if not getattr(args, field) and bundled.is_file():
+            if child not in replaced and not getattr(args, field) and bundled.is_file():
                 setattr(args, field, bundled)
-    for child in ("drive", "pivot", "scoop"):
+    if args.stage == "final":
+        for parent, children in (("move", ("drive", "pivot")), ("dump", ("scoop",))):
+            policy = getattr(args, parent + "_policy")
+            if policy is not None:
+                folder = policy_run(policy)
+                for child in children:
+                    field = child + "_policy"
+                    bundled = folder / "children" / child / "policy.bin"
+                    if not getattr(args, field) and bundled.is_file():
+                        setattr(args, field, bundled)
+        if args.fee_settings is None and args.dump_policy:
+            archived = policy_run(args.dump_policy) / "fee-settings.json"
+            if not archived.is_file():
+                parser.error("5-1 needs the 4B-1 run's fee-settings.json or an explicit --fee-settings.")
+            args.fee_settings = archived
+            args.fee_refresh_motion = args.preview is None
+    for child in ("drive", "pivot", "scoop", "move", "dump"):
         supplied = getattr(args, child + "_policy")
         if child in required and not supplied:
             parser.error(f"Step {args.step} needs --{child}-policy or the saved children/{child}/policy.bin")
@@ -550,7 +648,8 @@ def arguments(argv=None):
             parser.error("FEE fixed headings must be within -180 to 180 degrees." if fee_heading else
                          "Fixed targets must be more than 5 and at most 180 degrees in magnitude.")
     for field, stage in (("resume", args.stage), ("preview", args.stage),
-                         ("drive_policy", "drive"), ("pivot_policy", "pivot"), ("scoop_policy", "scoop")):
+                         ("drive_policy", "drive"), ("pivot_policy", "pivot"), ("scoop_policy", "scoop"),
+                         ("move_policy", "move"), ("dump_policy", "dump")):
         path = getattr(args, field)
         if path:
             path = path.expanduser().resolve()
@@ -616,8 +715,9 @@ def main():
             else:
                 world = IsaacPivotWorld(args.envs, device=args.device, viewer=args.viewer, time_scale=args.time_scale)
             if args.preview:
-                completed, successes = preview(world, args)
-                receipt = dict(mode="preview", completed=completed, successes=successes)
+                receipt = dict(mode="preview")
+                completed, successes = preview(world, args, result=receipt)
+                receipt.update(completed=completed, successes=successes)
             elif args.auto_advance:
                 receipt = train_curriculum(world, args)
             else:

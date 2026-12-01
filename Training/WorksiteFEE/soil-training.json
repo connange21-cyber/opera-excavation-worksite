@@ -1,6 +1,17 @@
 {
   "mound_height_m": [0.70, 1.40],
+  "unit_weight_kn_m3_range": [16.0, 22.0],
+  "interface_friction_rad_range": [0.2, 0.4],
+  "failure_angle_model": "vt_6_11",
+  "failure_angle_reference": "horizontal",
+  "zone_area_scale": 2.0,
+  "zone_min_gap_m": 1.0,
+  "mound_radius_scale": 1.25,
+  "pit_depth_scale": 2.0,
+  "swing_rate_deg_s": 15.0,
+  "turn_rate_deg_s": 7.0,
+  "match_track_turn_rate": true,
   "profiles": [
-    {"name": "zero", "cohesion_pa": [0.0, 0.0], "friction_deg": [0.0, 0.0]}
+    {"name": "training", "cohesion_pa": [0.0, 60000.0], "friction_deg": [15.0, 45.0]}
   ]
 }

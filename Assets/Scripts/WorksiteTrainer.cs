@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -19,6 +20,7 @@ public static class WorksiteTrainer
         ? "worksite-mean95-and-success95-of100-pivot-rear-v2"
         : "worksite-mean95-and-success95-of100-v1";
     internal const string ScoopAlignmentRule = "fixed-bearing-reachable-stationary-v1";
+    const string ScoopHoldRule = "retained-a-volume-2s-v1";
     const string GateMetric = "mean_phase_score_and_success_rate";
 
     [Serializable]
@@ -28,6 +30,9 @@ public static class WorksiteTrainer
         public int episodes = 10000, workers = 4, batchSize = 16, seed = 42, evalEvery = 200, evalEpisodes = EvaluationEpisodes;
         public float seconds = 60, timeScale = 100;
         public bool autoAdvance;
+        public bool fee;
+        public string feeSettings;
+        public int additionalEpisodes, saveEvery = Milestone;
         public int phase; // 0 follows the curriculum; a positive index trains only the selected component.
     }
 
@@ -41,7 +46,7 @@ public static class WorksiteTrainer
         public int phase;
         public string phaseName, stepId;
         public string evaluationRule; // Absent in checkpoints certified under the older 80% rule.
-        public string scoopAlignmentRule;
+        public string scoopAlignmentRule, scoopHoldRule;
         // One cumulative policy episode per mastered reward component (zero = not yet mastered).
         public int[] phasePassedAt;
         public Settings settings;
@@ -77,7 +82,12 @@ public static class WorksiteTrainer
         var settings = new Settings();
         JsonUtility.FromJsonOverwrite(File.ReadAllText(configPath), settings);
         int first = WorksiteJob.StageIndex(settings.stage);
-        var stagePhases = WorksiteJob.PhaseNames(settings.stage);
+        if (settings.fee && (!WorksiteJob.SupportsFeeTraining(settings.stage, settings.phase) || settings.autoAdvance ||
+            settings.additionalEpisodes < 1 || settings.saveEvery < 1))
+            throw new ArgumentException("Unity FEE training requires 4A-5 or 4B-1 and positive additionalEpisodes and saveEvery.");
+        if (settings.fee && settings.stage == "scoop" && string.IsNullOrWhiteSpace(settings.resumeFrom))
+            throw new ArgumentException("Unity 4A-5 fine-tuning requires a FEE scoop checkpoint.");
+        var stagePhases = WorksiteJob.PhaseNames(settings.stage, settings.fee);
         if (settings.phase < 0 || settings.phase > stagePhases.Length)
             throw new ArgumentException($"Phase must be 1–{stagePhases.Length} for {settings.stage}. Omit it to follow the curriculum.");
         bool singlePhase = settings.phase != 0;
@@ -87,11 +97,15 @@ public static class WorksiteTrainer
             throw new ArgumentException($"Worksite promotion uses exactly {EvaluationEpisodes} evaluation episodes.");
         if (string.IsNullOrWhiteSpace(settings.project) || !Directory.Exists(settings.project) ||
             settings.episodes < 1 || settings.workers < 1 || settings.batchSize < 1 ||
-            settings.evalEvery < 1 || !float.IsFinite(settings.seconds) ||
+            settings.evalEvery < (settings.fee ? 0 : 1) || !float.IsFinite(settings.seconds) ||
             settings.seconds <= 0 || !float.IsFinite(settings.timeScale) || settings.timeScale <= 0 || settings.timeScale > 100)
             throw new ArgumentException("Invalid project, episode, worker, batch, evaluation or timing setting.");
-        string selected = singlePhase ? $"_{WorksiteJob.StepId(settings.stage, settings.phase)}_{settings.stage}_{stagePhases[settings.phase - 1]}" : "";
-        string suite = Directory.CreateDirectory(Path.Combine(Path.GetFullPath(settings.project), "UserSettings", "WorksiteRuns",
+        string selected = singlePhase ? $"_{WorksiteJob.StepId(settings.stage, settings.phase, settings.fee)}_{settings.stage}_{stagePhases[settings.phase - 1]}" : "";
+        string runRoot = Path.Combine(Path.GetFullPath(settings.project), "UserSettings");
+        runRoot = settings.fee
+            ? Path.Combine(runRoot, "WorksiteFEE", "UnityRuns", WorksiteJob.StepId(settings.stage, settings.phase, true))
+            : Path.Combine(runRoot, "WorksiteRuns");
+        string suite = Directory.CreateDirectory(Path.Combine(runRoot,
             $"{DateTime.Now:yyyyMMdd-HHmmss}{selected}_seed{settings.seed}_{Guid.NewGuid():N}")).FullName;
         Debug.Log($"WORKSITE RUN {suite}");
         string stage = settings.stage;
@@ -102,7 +116,11 @@ public static class WorksiteTrainer
             string requested = string.IsNullOrWhiteSpace(settings.resumeFrom) ? "" : Path.GetFullPath(settings.resumeFrom);
             string resume = requested;
             var prior = new RunInfo();
-            if (resume.Length > 0)
+            if (settings.fee)
+            {
+                resume = PrepareFeeRun(suite, requested, settings);
+            }
+            else if (resume.Length > 0)
             {
                 string manifest = Path.Combine(Path.GetDirectoryName(resume), "run.json");
                 // A running trainer replaces its live policy.bin. Pin exactly the copy loaded
@@ -113,6 +131,12 @@ public static class WorksiteTrainer
                     JsonUtility.FromJsonOverwrite(WorksiteRollout.ReadSharedText(manifest), prior);
             }
             string[] sources = { settings.drive, settings.pivot, settings.move, settings.scoop, settings.dump };
+            if (settings.fee && settings.stage == "dump" && string.IsNullOrWhiteSpace(sources[3]) && requested.Length != 0)
+            {
+                string root = WorksiteFeeSoil.PolicyRunFolder(new FileInfo(requested).Directory).FullName;
+                string bundledScoop = Path.Combine(root, "children", "scoop", PolicyName);
+                if (File.Exists(bundledScoop)) sources[3] = bundledScoop;
+            }
             string[] inherited = { prior.drive, prior.pivot, prior.move, prior.scoop, prior.dump };
             bool sameEvaluationRule = prior.evaluationRule == EvaluationRuleFor(settings.stage);
             for (int i = 0; i < sources.Length; i++)
@@ -122,10 +146,17 @@ public static class WorksiteTrainer
                 if (sameEvaluationRule && string.IsNullOrWhiteSpace(sources[i])) sources[i] = inherited[i];
                 if (!string.IsNullOrWhiteSpace(sources[i]))
                 {
-                    string target = Path.Combine(Directory.CreateDirectory(Path.Combine(suite, "frozen")).FullName,
-                                                 WorksiteJob.Stages[i] + ".bin");
-                    File.Copy(Path.GetFullPath(sources[i]), target);
-                    DigOnlyPpoPolicy.LoadWorksite(target, WorksiteJob.Stages[i]);
+                    string child = WorksiteJob.Stages[i];
+                    string target = settings.fee ? Path.Combine(suite, "children", child, PolicyName)
+                        : Path.Combine(suite, "frozen", child + ".bin");
+                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    if (settings.fee)
+                        DigOnlyPpoPolicy.LoadWorksite(Path.GetFullPath(sources[i]), child, fee: true).Save(target);
+                    else
+                    {
+                        File.Copy(Path.GetFullPath(sources[i]), target);
+                        DigOnlyPpoPolicy.LoadWorksite(target, child);
+                    }
                     sources[i] = target;
                 }
             }
@@ -133,24 +164,30 @@ public static class WorksiteTrainer
             if (first == WorksiteJob.MoveIndex) Require(sources[1], "pivot");
             if (first == 4) Require(sources[3], "scoop");
             AtomicText(Path.Combine(suite, "settings.json"), JsonUtility.ToJson(settings, true));
-            using var pool = new Pool(suite, Math.Min(settings.workers, Math.Max(settings.batchSize, settings.evalEpisodes)));
+            int evalJobs = settings.evalEvery > 0 ? settings.evalEpisodes : 0;
+            using var pool = new Pool(suite, Math.Min(settings.workers, Math.Max(settings.batchSize, evalJobs)));
             for (int i = first; i < WorksiteJob.Stages.Length; i++)
             {
                 stage = WorksiteJob.Stages[i];
-                string directory = Directory.CreateDirectory(Path.Combine(suite, stage)).FullName;
-                var model = resume.Length > 0 ? DigOnlyPpoPolicy.LoadWorksite(resume, stage) :
-                    DigOnlyPpoPolicy.CreateWorksite(stage, Seed(settings.seed, i, 0, false));
+                string directory = settings.fee ? suite : Directory.CreateDirectory(Path.Combine(suite, stage)).FullName;
+                var model = resume.Length > 0 ? DigOnlyPpoPolicy.LoadWorksite(resume, stage, settings.fee) :
+                    DigOnlyPpoPolicy.CreateWorksite(stage, Seed(settings.seed, i, 0, false), settings.fee);
                 committed = model.Episodes;
-                string[] phases = WorksiteJob.PhaseNames(stage);
+                string[] phases = WorksiteJob.PhaseNames(stage, settings.fee);
                 info = new RunInfo { stage = stage, parentCheckpoint = resume, requestedCheckpoint = requested, startingEpisode = committed, settings = settings,
-                    actionCount = WorksiteJob.Actions(stage),
+                    observationCount = settings.fee ? WorksiteFeeSoil.Inputs : WorksiteJob.Inputs,
+                    actionCount = settings.fee ? WorksiteFeeSoil.PrimitiveActions : WorksiteJob.Actions(stage),
                     evaluationRule = EvaluationRuleFor(stage),
                     scoopAlignmentRule = stage == "scoop" ? ScoopAlignmentRule : null,
+                    scoopHoldRule = stage == "scoop" || stage == "dump" ? ScoopHoldRule : null,
                     phasePassedAt = resume.Length > 0 && sameEvaluationRule ? prior.phasePassedAt : null,
                     drive = sources[0], pivot = sources[1], move = sources[2], scoop = sources[3], dump = sources[4] };
                 // The earlier alignment test could pass while backing out of reach.
                 if (stage == "scoop" && prior.scoopAlignmentRule != ScoopAlignmentRule && info.phasePassedAt?.Length > 0)
                     info.phasePassedAt[0] = 0;
+                // Phase five previously tested a half-second hold. Preserve earlier phase results.
+                if (stage == "scoop" && prior.scoopHoldRule != ScoopHoldRule && info.phasePassedAt?.Length == 5)
+                    info.phasePassedAt[4] = 0;
                 RestorePhase(info, stage, committed, settings.phase);
                 // Repeating or revisiting an earlier step starts a new branch of this policy.
                 // Later evaluations of the parent do not certify the weights we are about to update.
@@ -165,17 +202,23 @@ public static class WorksiteTrainer
                 string csv = Path.Combine(directory, "episodes.csv");
                 Debug.Log($"WORKSITE CSV {csv}");
                 using var episodes = NewCsv(csv,
-                    "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg,pivot_rear_contact,pivot_edge_contacts,pivot_rear_contact_reward,pivot_edge_penalty,scoop_aim_progress_reward,scoop_aim_worsening_penalty,pivot_side_tilt_penalty,scoop_anchored_aim_deg,scoop_live_aim_deg,scoop_cut_radius_m,scoop_chassis_stopped");
+                    "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg,pivot_rear_contact,pivot_edge_contacts,pivot_rear_contact_reward,pivot_edge_penalty,scoop_aim_progress_reward,scoop_aim_worsening_penalty,pivot_side_tilt_penalty,scoop_anchored_aim_deg,scoop_live_aim_deg,scoop_cut_radius_m,scoop_chassis_stopped" +
+                    (settings.fee ? ",unit_weight_kn_m3,density_kg_m3,cohesion_pa,phi_deg,delta_rad" : "") +
+                    (settings.fee && stage == "dump" ? ",dump_approach_reward,peak_dump_entry_load_m3" : ""));
                 using var evaluations = NewCsv(Path.Combine(directory, "evaluations.csv"), "episode,successes,trials,success_rate,passed,phase,phase_name,mean_phase_score,step_id,gate_metric,gate_threshold");
                 bool paused = false;
+                int milestone = settings.fee ? settings.saveEvery : Milestone;
                 while (committed < settings.episodes && !passed)
                 {
                     Signal(suite, "training", info, committed, $"target={settings.episodes}");
-                    // Split at every hard boundary, even for worker/batch counts not dividing 1000.
+                    // Split even when a batch would cross a checkpoint or evaluation boundary.
+                    int untilEval = settings.evalEvery > 0 ? settings.evalEvery - committed % settings.evalEvery : int.MaxValue;
                     int count = Math.Min(settings.batchSize, Math.Min(settings.episodes - committed,
-                        Math.Min(Milestone - committed % Milestone, settings.evalEvery - committed % settings.evalEvery)));
+                        Math.Min(milestone - committed % milestone, untilEval)));
                     var results = pool.Collect(settings, info, checkpoint, committed, count, false);
                     var trajectories = results.Select(r => r.steps).ToList();
+                    if (settings.fee && stage == "dump")
+                        Debug.Log($"WORKSITE 4B-1 episode={committed + count} handoffs={results.Count(r => r.metrics.start_dump_load_m3 > 0)}/{count} rollouts={trajectories.Count(steps => steps.Count > 0)}/{count}");
                     model.Train(trajectories, count);
                     for (int j = 0; j < count; j++)
                     {
@@ -186,7 +229,7 @@ public static class WorksiteTrainer
                     model.Save(checkpoint);
                     committed = model.Episodes;
                     bool promoted = false;
-                    if (committed % settings.evalEvery == 0 || committed == settings.episodes)
+                    if (settings.evalEvery > 0 && (committed % settings.evalEvery == 0 || committed == settings.episodes))
                     {
                         Signal(suite, "evaluating", info, committed, $"held-out episodes={settings.evalEpisodes}");
                         var tests = pool.Collect(settings, info, checkpoint, committed, settings.evalEpisodes, true);
@@ -207,7 +250,7 @@ public static class WorksiteTrainer
                         }
                     }
                     // Snapshot after evaluation so a milestone that also passes a phase resumes in the next one.
-                    if (committed % Milestone == 0 || promoted) Snapshot(directory, committed);
+                    if (committed % milestone == 0 || promoted) Snapshot(directory, committed);
                     if (paused) break;
                 }
                 string final = Snapshot(directory, committed);
@@ -244,7 +287,8 @@ public static class WorksiteTrainer
 
     static void RestorePhase(RunInfo info, string stage, int cutoff, int selection)
     {
-        string[] phases = WorksiteJob.PhaseNames(stage);
+        bool fee = info.settings?.fee == true;
+        string[] phases = WorksiteJob.PhaseNames(stage, fee);
         info.phasePassedAt ??= new int[phases.Length]; // Without recorded phase history, start at the first component.
         if (info.phasePassedAt.Length != phases.Length)
             throw new InvalidDataException($"Unexpected curriculum for {stage} in checkpoint run.json.");
@@ -264,8 +308,42 @@ public static class WorksiteTrainer
         }
         int firstMissing = Array.IndexOf(info.phasePassedAt, 0);
         info.phase = selection != 0 ? selection : firstMissing >= 0 ? firstMissing + 1 : phases.Length;
-        info.stepId = WorksiteJob.StepId(stage, info.phase);
+        info.stepId = WorksiteJob.StepId(stage, info.phase, fee);
         info.phaseName = phases[info.phase - 1];
+    }
+
+    static string PrepareFeeRun(string suite, string source, Settings settings)
+    {
+        var model = source.Length == 0 ? null : DigOnlyPpoPolicy.LoadWorksite(source, settings.stage, fee: true);
+        settings.episodes = checked((model?.Episodes ?? 0) + settings.additionalEpisodes);
+        string archived = WorksiteFeeSoil.ReadPolicySettings(source);
+        string soil;
+        if (!string.IsNullOrWhiteSpace(settings.feeSettings))
+            soil = File.ReadAllText(Path.GetFullPath(settings.feeSettings));
+        else
+        {
+            if (archived == null && settings.stage == "scoop")
+                throw new FileNotFoundException("Missing fee-settings.json for the source checkpoint. Supply its full soil settings with -FeeSettings.");
+            string defaultJson = Resources.Load<TextAsset>("WorksiteFEE/settings").text;
+            var sourceSettings = JsonNode.Parse(archived ?? defaultJson).AsObject();
+            var defaults = JsonNode.Parse(defaultJson).AsObject();
+            foreach (string key in new[] { "interface_friction_rad_range", "failure_angle_model" })
+                if (!sourceSettings.ContainsKey(key)) sourceSettings[key] = defaults[key].DeepClone();
+            var training = JsonNode.Parse(File.ReadAllText(Path.Combine(settings.project,
+                "Training", "WorksiteFEE", "soil-training.json"))).AsObject();
+            foreach (string key in new[] { "profiles", "unit_weight_kn_m3_range", "failure_angle_reference",
+                                           "zone_area_scale", "zone_min_gap_m", "mound_radius_scale", "pit_depth_scale",
+                                           "swing_rate_deg_s", "turn_rate_deg_s", "match_track_turn_rate" })
+                sourceSettings[key] = training[key]?.DeepClone() ?? throw new InvalidDataException($"Training soil is missing {key}.");
+            soil = sourceSettings.ToJsonString();
+        }
+        AtomicText(Path.Combine(suite, "fee-settings.json"), soil);
+        if (model == null) return "";
+        string parent = Directory.CreateDirectory(Path.Combine(suite, "parent")).FullName;
+        string pinned = Path.Combine(parent, PolicyName);
+        model.Save(pinned);
+        AtomicText(Path.Combine(parent, "fee-settings.json"), archived ?? soil);
+        return pinned;
     }
 
     static string PinParent(string suite, string source, string stage, RunInfo prior, string manifest)
@@ -311,8 +389,13 @@ public static class WorksiteTrainer
     {
         var m = r.metrics;
         string reason = "\"" + r.end.Replace("\"", "\"\"") + "\"";
-        writer.WriteLine(FormattableString.Invariant(
+        writer.Write(FormattableString.Invariant(
             $"{episode},{r.totalReward:R},{(r.success ? 1 : 0)},{reason},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},{info.phase},{info.phaseName},{m.phase_score:R},{info.stepId},{layoutSeed},{m.initial_distance_m:R},{m.initial_bearing_deg:R},{(m.pivot_rear_contact ? 1 : 0)},{m.pivot_edge_contacts},{m.pivot_rear_contact_reward:R},{m.pivot_edge_penalty:R},{m.scoop_aim_progress_reward:R},{m.scoop_aim_worsening_penalty:R},{m.pivot_side_tilt_penalty:R},{m.scoop_anchored_aim_deg:R},{m.scoop_live_aim_deg:R},{m.scoop_cut_radius_m:R},{(m.scoop_chassis_stopped ? 1 : 0)}"));
+        if (info.settings.fee)
+            writer.Write(FormattableString.Invariant($",{m.unit_weight_kn_m3:R},{m.density_kg_m3:R},{m.cohesion_pa:R},{m.phi_deg:R},{m.delta_rad:R}"));
+        if (info.settings.fee && info.stage == "dump")
+            writer.Write(FormattableString.Invariant($",{m.dump_approach_reward:R},{m.peak_dump_entry_load_m3:R}"));
+        writer.WriteLine();
     }
 
     static string Snapshot(string directory, int episode)
@@ -323,6 +406,8 @@ public static class WorksiteTrainer
             string pending = Directory.CreateDirectory(target + ".pending").FullName;
             foreach (string file in new[] { PolicyName, "episodes.csv", "run.json" })
                 File.Copy(Path.Combine(directory, file), Path.Combine(pending, file));
+            string soil = Path.Combine(directory, "fee-settings.json");
+            if (File.Exists(soil)) File.Copy(soil, Path.Combine(pending, "fee-settings.json"));
             Directory.Move(pending, target);
             Debug.Log($"WORKSITE CHECKPOINT {target}");
         }
@@ -402,6 +487,7 @@ public static class WorksiteTrainer
                         cancelled.Token.ThrowIfCancellationRequested();
                         int ep = evaluate ? j + 1 : version + j + 1;
                         var job = new WorksiteJob { stage = info.stage, phase = info.phase, version = version, episode = ep, evaluate = evaluate,
+                            fee = settings.fee, materialEpisode = settings.fee ? ep : 0,
                             seed = Seed(settings.seed, WorksiteJob.StageIndex(info.stage), ep, evaluate),
                             seconds = settings.seconds, timeScale = settings.timeScale, policy = checkpoint,
                             drive = info.drive, pivot = info.pivot, move = info.move, scoop = info.scoop, dump = info.dump };

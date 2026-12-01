@@ -2,7 +2,7 @@
 
 import math
 import torch
-from Experiments.IsaacPivot.drive_task import DriveTask
+from Experiments.IsaacPivot.drive_task import DriveTask, footprint_distance
 from Experiments.IsaacPivot.move_task import MoveTask
 from Experiments.IsaacPivot.observations import marker_heading_error
 from Experiments.IsaacPivot.soil_task import SoilTask
@@ -90,6 +90,49 @@ class FeeMove(LoadObservations, MoveTask):
 
 
 class FeeSoil(LoadObservations, SoilTask):
+    dump_success_bonuses = {1: 1.}
+    dump_approach_scale = .30
+
+    def __init__(self, world, num_envs, device, seconds, goal, seed, *, stage, phase, scoop_policy=None):
+        super().__init__(world, num_envs, device, seconds, goal, seed,
+                         stage=stage, phase=phase, scoop_policy=scoop_policy)
+        if stage == "dump":
+            self.initial_dump_distance = torch.zeros_like(self.time)
+            self.best_dump_distance = torch.zeros_like(self.time)
+            self.dump_approach_reward = torch.zeros_like(self.time)
+            self.peak_dump_entry_load_m3 = torch.zeros_like(self.time)
+
+    def _spawn(self, ids):
+        super()._spawn(ids)
+        if self.stage == "dump":
+            for field in (self.initial_dump_distance, self.best_dump_distance,
+                          self.dump_approach_reward, self.peak_dump_entry_load_m3):
+                field[ids] = 0.
+
+    def _start_dump(self, ids):
+        super()._start_dump(ids)
+        distance = footprint_distance(self.s["tip_position"][ids], self.fill[ids], self.soil.box_width)
+        self.initial_dump_distance[ids] = self.best_dump_distance[ids] = distance
+        self.dump_approach_reward[ids] = 0.
+        self.peak_dump_entry_load_m3[ids] = torch.where(distance == 0, self.payload_a_m3[ids], 0.)
+
+    def _dump_reward(self, valid):
+        gain, success = super()._dump_reward(valid)
+        distance = footprint_distance(self.s["tip_position"], self.fill, self.soil.box_width)
+        # Consume newly crossed distance even with an empty bucket. Reloading or
+        # re-entering the same stretch must never earn a second approach payment.
+        best = torch.where(valid, torch.minimum(distance, self.best_dump_distance), self.best_dump_distance)
+        advance = (self.best_dump_distance - best) / self.initial_dump_distance.clamp_min(1e-5)
+        load_fraction = (self.payload_a_m3 / self.start_dump_load_m3.clamp_min(1e-8)).clamp(0, 1)
+        approach = torch.where(valid & (self.initial_dump_distance > 1e-5),
+                               self.dump_approach_scale * advance * load_fraction, 0.)
+        self.best_dump_distance = best
+        self.dump_approach_reward += approach
+        self.peak_dump_entry_load_m3 = torch.where(
+            valid & (distance == 0), torch.maximum(self.peak_dump_entry_load_m3, self.payload_a_m3),
+            self.peak_dump_entry_load_m3)
+        return gain + approach, success
+
     def create_soil(self):
         from .physical_soil import PhysicalSoil
         return PhysicalSoil(self.world)

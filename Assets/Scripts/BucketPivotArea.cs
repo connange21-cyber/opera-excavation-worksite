@@ -13,6 +13,7 @@ public sealed class BucketPivotArea : MonoBehaviour
     public const float StartBoom = -27f, PressLimit = 7f;
     public const float BoomRate = 14f, ArmRate = 12f, BucketRate = 14f, SwingRate = 7f;
     internal const float SwingStopSpeed = 1f; // degrees per second
+    internal const float LegacyTrackTurnRateRadS = .6f;
     static readonly float[] InitialAngles = { StartBoom, 95f, 65f, 0f };
     static readonly float[] MinimumTargets = { -46f, 80f, 50f };
     static readonly float[] MaximumTargets = { PressLimit, 110f, 80f };
@@ -32,7 +33,14 @@ public sealed class BucketPivotArea : MonoBehaviour
     public float SideTiltDegrees => Mathf.Asin(Mathf.Clamp01(Mathf.Abs(Chassis.transform.right.y))) * Mathf.Rad2Deg;
     public float FrontClearance => .5f * (WheelClearance(wheels[4]) + WheelClearance(wheels[5]));
     public float FrontTrackHeight => .5f * (wheels[4].transform.position.y + wheels[5].transform.position.y);
-    public float SwingCommand => joints[3].xDrive.targetVelocity / SwingRate;
+    public float SwingCommand
+    {
+        get
+        {
+            float target = joints[3].xDrive.targetVelocity;
+            return target > 0f ? 1f : target < 0f ? -1f : 0f;
+        }
+    }
     public float MaxTrackMotorTorque => wheels.Max(w => Mathf.Abs(w.motorTorque));
 
     ArticulationBody[] joints;
@@ -165,7 +173,8 @@ public sealed class BucketPivotArea : MonoBehaviour
 
     // Digging uses A's joint/action order. Pivot policies retain the distinct IDs in Act().
     // Only swing uses a velocity target; neutral captures the physical angle once.
-    public void ApplyWorksiteCommand(int driveAction, int jointAction, float dt, bool allowBrakeRelease = true)
+    public void ApplyWorksiteCommand(int driveAction, int jointAction, float dt, bool allowBrakeRelease = true,
+        float swingRateDegS = SwingRate, float trackTurnRateRadS = LegacyTrackTurnRateRadS)
     {
         if (!soilMap) throw new InvalidOperationException("Worksite controls require a soil map.");
         if ((uint)jointAction >= ActionCount) throw new ArgumentOutOfRangeException(nameof(jointAction));
@@ -195,9 +204,9 @@ public sealed class BucketPivotArea : MonoBehaviour
         }
         // Slewing the upper body is always possible. Only a ground-supported bucket back
         // can release the parked tracks for a worksite pivot. Recheck after every physics step.
-        SetSwingSpeed(jointAction == 7 ? -SwingRate : jointAction == 8 ? SwingRate : 0f,
+        SetSwingSpeed(jointAction == 7 ? -swingRateDegS : jointAction == 8 ? swingRateDegS : 0f,
             allowBrakeRelease: allowBrakeRelease && BucketRearOnlySupported);
-        tracks.SetDriveTarget(speed, driveAction == TrackLeft ? .6f : driveAction == TrackRight ? -.6f : 0f);
+        tracks.SetDriveTarget(speed, driveAction == TrackLeft ? trackTurnRateRadS : driveAction == TrackRight ? -trackTurnRateRadS : 0f);
     }
 
     public void ApplyTrackTurnAssist(int track, float rateDegS, float maxTorqueNm, float gainNmS)

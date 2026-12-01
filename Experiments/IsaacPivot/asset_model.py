@@ -2,15 +2,21 @@
 
 from math import atan2, degrees, hypot
 
+from .unity_machine import DRIVEN_LINKS, read_machine
+
 # Assets/Prefab/zx120.prefab. Axis +Y presses the boom down; +Z slews the upper body left.
 JOINT_NAMES = ("boom_joint", "arm_joint", "bucket_joint", "swing_joint")
-LIMITS_DEG = ((-70, 44), (30, 152), (-33, 143))
-SPRINGS = (1e6, 2e6, 1e6, 2e6)
-DAMPERS = (750000, 2e6, 1e6, 2e6)
-FORCE_LIMITS = (1e5, 25000, 50000, 3.2e6)
+MASSES, _drives = read_machine()
+LIMITS_DEG = tuple((_drives[n]["lowerLimit"], _drives[n]["upperLimit"]) for n in DRIVEN_LINKS[:3])
+SPRINGS = tuple(_drives[n]["stiffness"] for n in DRIVEN_LINKS)
+DAMPERS = tuple(_drives[n]["damping"] for n in DRIVEN_LINKS)
+FORCE_LIMITS = tuple(_drives[n]["forceLimit"] for n in DRIVEN_LINKS)
 WHEELS = tuple(f"wheel_{axle}_{side}" for axle in ("rear", "middle", "front") for side in ("L", "R"))
 WHEEL_RADIUS = 0.25
+TRACK_HALF_WIDTH_M = 1.0
+WHEEL_MASS, CARRIER_MASS, WHEEL_HEIGHT = 50.0, 3.0, 0.30
 TOOTH_LATERAL_M = (-0.28, -0.14, 0.0, 0.14, 0.28)
+TOOTH_TILT_DEG = 30.0  # Rotation of the tooth working face about the bucket link's +Y.
 # BucketRocks.RearProfile (Unity local y,z). At zero hinge angle these map to Isaac +x,-z.
 REAR = (
     (-0.145, -0.417),
@@ -51,7 +57,11 @@ def write_asset(path, *, viewer=False):
             color = colors.get(body_name, (0.055, 0.065, 0.075))
             shape.CreateDisplayColorAttr([Gf.Vec3f(*color)])
 
-    def body(name, origin, mass, com, dimensions):
+    def box_inertia(mass, dimensions):
+        x, y, z = dimensions
+        return tuple(mass * v / 12 for v in (y*y + z*z, x*x + z*z, x*x + y*y))
+
+    def body(name, origin, mass, com, dimensions, *, diagonal=None):
         link = UsdGeom.Xform.Define(stage, f"{root}/{name}")
         link.AddTranslateOp().Set(Gf.Vec3d(*origin))
         rigid = link.GetPrim()
@@ -59,11 +69,8 @@ def write_asset(path, *, viewer=False):
         inertia = UsdPhysics.MassAPI.Apply(rigid)
         inertia.CreateMassAttr(mass)
         inertia.CreateCenterOfMassAttr(Gf.Vec3f(*com))
-        # Explicit box inertias about the COM. Unity computes inertia from cooked meshes.
-        x, y, z = dimensions
-        inertia.CreateDiagonalInertiaAttr(
-            Gf.Vec3f(*(mass * v / 12 for v in (y * y + z * z, x * x + z * z, x * x + y * y)))
-        )
+        # The Isaac link shapes approximate the Unity cooked meshes.
+        inertia.CreateDiagonalInertiaAttr(Gf.Vec3f(*(diagonal or box_inertia(mass, dimensions))))
         body_locations[name] = origin
         return rigid
 
@@ -93,18 +100,37 @@ def write_asset(path, *, viewer=False):
             j.CreateLowerLimitAttr(limits[0])
             j.CreateUpperLimitAttr(limits[1])
 
-    base = body("base", (0, 0, 0), 3000 + 3816, (-0.087, 0, 0.54), (3.6, 2.25, 0.78))
+    # Unity has a fixed joint between the root box (COM z=1) and base_link
+    # (COM at the origin). Its six WheelColliders add no separate rigid bodies.
+    # In Isaac the rotating wheels and sprung carriers are physical links, so
+    # allocate their mass from the lower chassis and preserve its first moment.
+    root_mass = MASSES["zx120"]
+    supports = len(WHEELS) * (WHEEL_MASS + CARRIER_MASS)
+    frame_mass = MASSES["base_link"] - supports
+    if frame_mass <= 0:
+        raise ValueError("Unity base_link must exceed the mass allocated to Isaac wheel supports.")
+    frame_com_z = -supports * WHEEL_HEIGHT / frame_mass
+    base_mass = root_mass + frame_mass
+    base_com_z = (root_mass + frame_mass * frame_com_z) / base_mass
+    root_inertia = box_inertia(root_mass, (5, 5, 1))
+    frame_inertia = box_inertia(frame_mass, (3.6, 2.25, .78))
+    offset = root_mass * (1 - base_com_z)**2 + frame_mass * (frame_com_z - base_com_z)**2
+    base_inertia = tuple(a + b + shift for a, b, shift in zip(root_inertia, frame_inertia, (offset, offset, 0)))
+    base = body("base", (0, 0, 0), base_mass, (0, 0, base_com_z), None, diagonal=base_inertia)
     UsdPhysics.ArticulationRootAPI.Apply(base)
     # Match the existing Unity belly collider, with separately modelled physical wheel supports.
     box("base", "belly", (0, 0, 1), (5, 5, 1))
-    body("upper", (0, 0, 0.643), 6514, (-0.5, 0, 0.57), (2.8, 2.35, 1.35))
+    body("upper", (0, 0, 0.643), MASSES["body_link"], (-0.5, 0, 0.57), (2.8, 2.35, 1.35))
     box("upper", "counterweight", (-0.48, 0, 0.55), (2.55, 2.2, 1.05))
     boom = (0.14, -0.16, 1.424)
     arm = (boom[0] + 4.60, boom[1], boom[2])
     bucket = (arm[0] + 2.519, arm[1], arm[2])
-    body("boom", boom, 992, (2.09, 0, 0.45), (4.60, 0.48, 0.9))
-    body("arm", arm, 392, (1.15, 0, 0), (2.519, 0.38, 0.48))
-    body("bucket", bucket, 384, (0.55, 0, 0.31), (1.22, 0.74, 0.84))
+    body("boom", boom, MASSES["boom_link"], (2.09, 0, 0.45), (4.60, 0.48, 0.9))
+    body("arm", arm, MASSES["arm_link"], (1.15, 0, 0), (2.519, 0.38, 0.48))
+    shell_masses = (("rear_shell", 1), ("teeth", 0.5), ("side_shell", 0.5))
+    bucket_mass = MASSES["bucket_link"] + MASSES["bucket_inner"] + MASSES["bucket_end_link"]
+    body("bucket", bucket, bucket_mass - sum(m for _, m in shell_masses),
+         (0.55, 0, 0.31), (1.22, 0.74, 0.84))
     box("boom", "shaft", (2.30, 0, 0.24), (4.36, 0.40, 0.36))
     box("arm", "shaft", (1.25, 0, 0), (2.36, 0.32, 0.30))
     joint(UsdPhysics.RevoluteJoint, "swing_joint", "base", "upper", "Z")
@@ -112,7 +138,7 @@ def write_asset(path, *, viewer=False):
         joint(UsdPhysics.RevoluteJoint, JOINT_NAMES[i], parent, child, "Y", LIMITS_DEG[i])
 
     # Separate rigid links retain contact forces for rear-only, teeth and other surfaces.
-    for name, mass in (("rear_shell", 1), ("teeth", 0.5), ("side_shell", 0.5)):
+    for name, mass in shell_masses:
         body(name, bucket, mass, (0.55, 0, 0.31), (1, 0.7, 0.5))
         joint(UsdPhysics.FixedJoint, f"attach_{name}", "bucket", name)
     outline = [(y, -z) for y, z in REAR]
@@ -121,7 +147,7 @@ def write_asset(path, *, viewer=False):
         angle = -degrees(atan2(bz - az, bx - ax))
         box("rear_shell", f"plate_{i}", center, (hypot(bx - ax, bz - az) + 0.006, 0.68, 0.035), angle)
     for i, y in enumerate(TOOTH_LATERAL_M):
-        box("teeth", f"tooth_{i}", (1.10, y, 0.09), (0.25, 0.075, 0.12), 30)
+        box("teeth", f"tooth_{i}", (1.10, y, 0.09), (0.25, 0.075, 0.12), TOOTH_TILT_DEG)
     # Side plates close the profile, so landing on the side never counts as clean rear support.
     for sign, label in ((1, "l"), (-1, "r")):
         hull = UsdGeom.Mesh.Define(stage, f"{root}/side_shell/cheek_{label}")
@@ -141,10 +167,10 @@ def write_asset(path, *, viewer=False):
         UsdPhysics.CollisionAPI.Apply(hull.GetPrim())
         UsdPhysics.MeshCollisionAPI.Apply(hull.GetPrim()).CreateApproximationAttr("convexHull")
     for i, name in enumerate(WHEELS):
-        origin = ((-1.5, 0, 1.5)[i // 2], 1 if i % 2 == 0 else -1, 0.30)
+        origin = ((-1.5, 0, 1.5)[i // 2], TRACK_HALF_WIDTH_M if i % 2 == 0 else -TRACK_HALF_WIDTH_M, WHEEL_HEIGHT)
         carrier = "carrier_" + name
-        body(carrier, origin, 3, (0, 0, 0), (0.17, 0.17, 0.15))
-        body(name, origin, 50, (0, 0, 0), (0.50, 0.26, 0.50))
+        body(carrier, origin, CARRIER_MASS, (0, 0, 0), (0.17, 0.17, 0.15))
+        body(name, origin, WHEEL_MASS, (0, 0, 0), (0.50, 0.26, 0.50))
         cylinder = UsdGeom.Cylinder.Define(stage, f"{root}/{name}/rim")
         cylinder.CreateAxisAttr("Y")
         cylinder.CreateHeightAttr(0.26)

@@ -24,7 +24,7 @@ def check(world, seed):
     draws = [sample_soil(world.settings, seed, profile=p["name"]) for p in world.settings["profiles"]]
     draws.sort(key=lambda material: cutting_force_n(world.settings, material, .15))
     soils = [draws[0], draws[-1]]
-    world.fee_contact.reset(lane, soils)
+    world.reset_soil_materials(lane, soils)
     cut = world.tip_local.new_tensor([[3.55, -.16]]).repeat(2, 1)
     fill = world.tip_local.new_tensor([[2.34, 3.73]]).repeat(2, 1)
     terrain = PhysicalSoil(world)

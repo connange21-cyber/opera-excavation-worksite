@@ -19,9 +19,17 @@ BUCKET_CAPACITY_M3 = .075
 
 
 class WorksiteSoil:
-    def __init__(self, num_envs, device):
-        self.positions = LOW_XY_M + (torch.arange(GRID_SIZE, device=device) + .5) * CELL_SIZE_M
-        self.height = self.positions.new_zeros((num_envs, GRID_SIZE, GRID_SIZE))
+    def __init__(self, num_envs, device, *, zone_area_scale=1., zone_min_gap_m=0.,
+                 mound_radius_scale=1., pit_depth_scale=1., map_scale=1):
+        self.zone_length_scale = math.sqrt(zone_area_scale)
+        self.box_width = BOX_WIDTH * self.zone_length_scale
+        self.zone_min_gap_m = zone_min_gap_m
+        self.mound_radius_scale = mound_radius_scale
+        self.pit_depth_scale = pit_depth_scale
+        self.grid_size = GRID_SIZE * map_scale
+        self.low_xy = LOW_XY_M * map_scale
+        self.positions = self.low_xy + (torch.arange(self.grid_size, device=device) + .5) * CELL_SIZE_M
+        self.height = self.positions.new_zeros((num_envs, self.grid_size, self.grid_size))
         # Deposited layers lie above native soil. Track their A fraction on subsequent passes.
         self._deposited = torch.zeros_like(self.height)
         self._deposited_a = torch.zeros_like(self.height)
@@ -38,13 +46,13 @@ class WorksiteSoil:
         self._lanes = torch.arange(num_envs, device=device)[:, None]
         axis = torch.arange(5, device=device)
         self._patch_x, self._patch_y = (v.flatten() for v in torch.meshgrid(axis, axis, indexing="ij"))
-        self._subcell_starts = self.positions.new_tensor([-.5, -.25, 0., .25]) * BOX_WIDTH
+        self._subcell_starts = self.positions.new_tensor([-.5, -.25, 0., .25]) * self.box_width
 
     def _grid_overlap(self, coordinates, center):
         """Fraction of each 25 cm cell's width inside each of the four observation bins."""
         left = coordinates[:, :, None] - CELL_SIZE_M / 2
         start = center[:, None, None] + self._subcell_starts
-        return (torch.minimum(left + CELL_SIZE_M, start + BOX_WIDTH / 4)
+        return (torch.minimum(left + CELL_SIZE_M, start + self.box_width / 4)
                 - torch.maximum(left, start)).clamp_min(0) / CELL_SIZE_M
 
     def _initial_remaining(self, height, zone):
@@ -77,9 +85,9 @@ class WorksiteSoil:
 
     def surface_height(self, points):
         """Bilinear terrain heights at one point or an array of points per environment."""
-        ij = ((points[..., :2] - LOW_XY_M) / CELL_SIZE_M - .5).nan_to_num().clamp(0, GRID_SIZE - 1)
+        ij = ((points[..., :2] - self.low_xy) / CELL_SIZE_M - .5).nan_to_num().clamp(0, self.grid_size - 1)
         lo = ij.long()
-        hi = (lo + 1).clamp_max(GRID_SIZE - 1)
+        hi = (lo + 1).clamp_max(self.grid_size - 1)
         x, y = (ij - lo).unbind(-1)
         lane = self._lanes if points.ndim == 3 else self._lanes[:, 0]
         near = torch.lerp(self.height[lane, lo[..., 0], lo[..., 1]], self.height[lane, hi[..., 0], lo[..., 1]], x)
@@ -100,7 +108,7 @@ class WorksiteSoil:
         tip = torch.where(active[:, None], tip, 0.)
         previous_tip = torch.where(active[:, None], previous_tip, 0.)
         # Work only on the 5x5 cells around each bucket. Indices remain unique at map edges.
-        corner = (((tip[:, :2] - LOW_XY_M) / CELL_SIZE_M).floor().long() - 2).clamp(0, GRID_SIZE - 5)
+        corner = (((tip[:, :2] - self.low_xy) / CELL_SIZE_M).floor().long() - 2).clamp(0, self.grid_size - 5)
         ix, iy = corner[:, :1] + self._patch_x, corner[:, 1:] + self._patch_y
         locations = (self._lanes, ix, iy)
         x, y = self.positions[ix], self.positions[iy]
@@ -132,7 +140,7 @@ class WorksiteSoil:
         # can be created per Unity physics tick (.02 s) on a valid cutting contact.
         proposed = torch.minimum(penetration, advance[:, None]).minimum((before + 2).clamp_min(0))
         proposed *= footprint * CELL_AREA
-        in_map = ((tip[:, :2] >= LOW_XY_M) & (tip[:, :2] < -LOW_XY_M)).all(dim=1)
+        in_map = ((tip[:, :2] >= self.low_xy) & (tip[:, :2] < -self.low_xy)).all(dim=1)
         free = (BUCKET_CAPACITY_M3 - self.payload_m3).clamp_min(0)
         max_cut = free.clamp_max((4/3 * math.pi * .1**3 / .02) * dt) * (active & in_map)
         cut = proposed * (max_cut / proposed.sum(1).clamp_min(1e-10)).clamp_max(1)[:, None]

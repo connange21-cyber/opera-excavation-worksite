@@ -26,7 +26,7 @@ from .asset_model import (
 )
 
 
-def _scene_config(path, count, viewer):
+def _scene_config(path, count, viewer, map_scale=1):
     # A single implicit group lets Isaac Lab pass contiguous joint buffers to PhysX.
     patterns = [*JOINT_NAMES, "spring_.*", "spin_.*"]
     drives = {
@@ -46,9 +46,9 @@ def _scene_config(path, count, viewer):
     class Scene(InteractiveSceneCfg):
         ground = AssetBaseCfg(
             prim_path="{ENV_REGEX_NS}/Ground",
-            init_state=AssetBaseCfg.InitialStateCfg(pos=(0, 0, -0.2)),
+            init_state=AssetBaseCfg.InitialStateCfg(pos=(0, 0, -0.2 * map_scale)),
             spawn=sim.CuboidCfg(
-                size=(32, 32, 0.4),
+                size=(32 * map_scale, 32 * map_scale, 0.4 * map_scale),
                 collision_props=sim.CollisionPropertiesCfg(),
                 physics_material=sim.RigidBodyMaterialCfg(static_friction=0.75, dynamic_friction=0.65),
                 visual_material=sim.PreviewSurfaceCfg(diffuse_color=(0.23, 0.25, 0.21)) if viewer else None,
@@ -74,7 +74,7 @@ def _scene_config(path, count, viewer):
             update_period=0.0,
         )
 
-    return Scene(num_envs=count, env_spacing=36.0, replicate_physics=True)
+    return Scene(num_envs=count, env_spacing=32.0 * map_scale + 4., replicate_physics=True)
 
 
 class IsaacPivotWorld:
@@ -82,6 +82,8 @@ class IsaacPivotWorld:
 
     dt = 0.02
     direct_tracks = False
+    swing_rate_rad_s = math.radians(7.)
+    track_turn_wheel_speed = .6
     _make_scene_config = staticmethod(_scene_config)
 
     def __init__(self, num_envs, device="cuda:0", *, viewer=False, time_scale=None):
@@ -340,7 +342,7 @@ class IsaacPivotWorld:
             self.robot.write_joint_damping_to_sim(c, joint_ids=self.wheel_dofs)
             self._park_mode = parked
         cmd_v = torch.zeros_like(self.targets)
-        cmd_v[:, 3] = slew * math.radians(7)
+        cmd_v[:, 3] = slew * self.swing_rate_rad_s
         self.robot.set_joint_position_target(self.targets, joint_ids=self.joints)
         self.robot.set_joint_velocity_target(cmd_v, joint_ids=self.joints)
         wheel_v = self.robot.data.joint_vel[:, self.wheel_dofs]
@@ -351,7 +353,7 @@ class IsaacPivotWorld:
             self.track_turn = (applied_drive == 3).float() - (applied_drive == 4).float()
             # Positive yaw in Isaac turns left. Left wheels reverse, right wheels advance.
             signs = middle.new_tensor([-1., 1., -1., 1., -1., 1.])
-            target = .6 * self.track_turn[:, None] * signs
+            target = self.track_turn_wheel_speed * self.track_turn[:, None] * signs
             spin_effort = ((target - middle) * 8000).clamp(-5000, 5000)
             traction = torch.where(self.track_turn[:, None] != 0, spin_effort, traction)
         # A stopped wheel's velocity target is zero. Its native implicit drive supplies the

@@ -18,15 +18,23 @@ public sealed class WorksiteJob
         new[] { "align", "cut", "load", "lift", "hold" }, new[] { "deposit", "deliver" }
     };
     static readonly string[] FeePivotPhases = { "heading_align" };
+    static readonly string[] FeeDumpPhases = { "deposit" };
     public string stage, policy, drive, pivot, move, scoop, dump;
     // Empty preserves the original PPO task. APPO jobs select native, near, medium, or a signed angle.
     public string pivotGoal;
     public bool simpleTurnTest;
     public bool fee;
+    public bool useCurrentFeeSettings;
     public int materialEpisode;
+    public WorksiteFeeSoil.ManualMaterial previewMaterial;
     public int episode, seed, version, phase;
     public float seconds, timeScale = 100f;
     public bool evaluate;
+    public int ObservationCount => fee ? WorksiteFeeSoil.Inputs : Inputs;
+    public int ActionCount => fee && stage != "move" ? WorksiteFeeSoil.PrimitiveActions : Actions(stage);
+
+    internal static bool SupportsFeeTraining(string stage, int phase) =>
+        (stage, phase) is ("scoop", 5) or ("dump", 1);
 
     public static int StageIndex(string name)
     {
@@ -45,8 +53,11 @@ public sealed class WorksiteJob
         joint = action % BucketPivotArea.ActionCount;
     }
 
-    public static string[] PhaseNames(string stage, bool fee = false) =>
-        fee && stage == "pivot" ? FeePivotPhases : Phases[StageIndex(stage)];
+    public static string[] PhaseNames(string stage, bool fee = false) => (fee, stage) switch {
+        (true, "pivot") => FeePivotPhases,
+        (true, "dump") => FeeDumpPhases,
+        _ => Phases[StageIndex(stage)]
+    };
 
     public static void ValidatePivotGoal(string stage, int phase, string goal, bool fee = false)
     {
@@ -70,6 +81,7 @@ public sealed class WorksiteJob
 [Serializable]
 public sealed class WorksiteRolloutMetrics
 {
+    public float unit_weight_kn_m3, density_kg_m3, cohesion_pa, phi_deg, delta_rad;
     public float initial_distance_m, initial_bearing_deg;
     public float heading_hold_s;
     public float distance_m, bearing_error_deg, payload_a_m3, deposited_a_m3, cut_m3, peak_lift_m, start_dump_load_m3, elapsed_s;
@@ -77,6 +89,7 @@ public sealed class WorksiteRolloutMetrics
     public int pivot_edge_contacts;
     public float pivot_rear_contact_reward, pivot_edge_penalty, pivot_side_tilt_penalty, pivot_supported_turn_deg;
     public float scoop_aim_progress_reward, scoop_aim_worsening_penalty;
+    public float dump_approach_reward, peak_dump_entry_load_m3;
     public float scoop_anchored_aim_deg, scoop_live_aim_deg, scoop_cut_radius_m;
     public bool scoop_chassis_stopped;
     public float phase_score;
@@ -86,7 +99,7 @@ public sealed class WorksiteRolloutMetrics
 // results matching its outstanding assignment, then updates after the whole batch arrives.
 public sealed class WorksiteRollout
 {
-    const int Format = 0x33525357;
+    const int Format = 0x33525357, FeeFormat = 0x46525357;
     public List<DigOnlyPpoPolicy.Step> steps;
     public bool success;
     public string end;
@@ -98,7 +111,7 @@ public sealed class WorksiteRollout
     {
         using (var w = new BinaryWriter(File.Create(path + ".tmp")))
         {
-            w.Write(Format);
+            w.Write(job.fee ? FeeFormat : Format);
             w.Write(job.stage);
             w.Write(job.version);
             w.Write(job.phase);
@@ -113,8 +126,8 @@ public sealed class WorksiteRollout
             if (!job.evaluate)
                 foreach (var step in steps)
                 {
-                    if (step.Observation.Length != WorksiteJob.Inputs)
-                        throw new InvalidDataException("A rollout observation must contain all 158 values.");
+                    if (step.Observation.Length != job.ObservationCount)
+                        throw new InvalidDataException($"A {job.stage} rollout must contain {job.ObservationCount} inputs.");
                     w.Write(step.Action);
                     w.Write(step.LogProbability);
                     w.Write(step.Value);
@@ -152,7 +165,7 @@ public sealed class WorksiteRollout
     public static WorksiteRollout Read(string path, WorksiteJob job)
     {
         using var r = new BinaryReader(File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
-        if (r.ReadInt32() != Format || r.ReadString() != job.stage || r.ReadInt32() != job.version || r.ReadInt32() != job.phase ||
+        if (r.ReadInt32() != (job.fee ? FeeFormat : Format) || r.ReadString() != job.stage || r.ReadInt32() != job.version || r.ReadInt32() != job.phase ||
             r.ReadInt32() != job.episode || r.ReadInt32() != job.seed || r.ReadBoolean() != job.evaluate)
             throw new InvalidDataException($"Wrong stage, episode or policy version for {path}.");
         var result = new WorksiteRollout {
@@ -160,7 +173,7 @@ public sealed class WorksiteRollout
             metrics = JsonUtility.FromJson<WorksiteRolloutMetrics>(r.ReadString())
         };
         int count = r.ReadInt32();
-        long bytes = (long)count * (WorksiteJob.Inputs + 5) * sizeof(float);
+        long bytes = (long)count * (job.ObservationCount + 5) * sizeof(float);
         if (count < 0 || bytes != r.BaseStream.Length - r.BaseStream.Position || string.IsNullOrEmpty(result.end) ||
             result.metrics == null || !float.IsFinite(result.metrics.phase_score) ||
             result.metrics.phase_score < 0 || result.metrics.phase_score > 1 || (!job.evaluate && count == 0 &&
@@ -171,9 +184,9 @@ public sealed class WorksiteRollout
         {
             var step = new DigOnlyPpoPolicy.Step {
                 Action = r.ReadInt32(), LogProbability = Number(r), Value = Number(r), Reward = Number(r),
-                DurationSeconds = Number(r), Observation = new float[WorksiteJob.Inputs]
+                DurationSeconds = Number(r), Observation = new float[job.ObservationCount]
             };
-            if (step.Action < 0 || step.Action >= WorksiteJob.Actions(job.stage) || step.DurationSeconds <= 0)
+            if (step.Action < 0 || step.Action >= job.ActionCount || step.DurationSeconds <= 0)
                 throw new InvalidDataException($"Invalid action or decision duration at step {i}.");
             for (int j = 0; j < step.Observation.Length; j++) step.Observation[j] = Number(r);
             result.steps.Add(step);

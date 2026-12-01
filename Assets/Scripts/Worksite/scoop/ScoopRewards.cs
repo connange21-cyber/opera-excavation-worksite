@@ -1,12 +1,52 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 public sealed partial class WorksiteStageEpisode
 {
     public const float ScoopFillRatio = .8f, LiftHeight = .15f;
+    public const float ScoopRetentionSeconds = 2f;
     const float AlignProgressPerDegree = .60f / 180f, AlignWorseningCostPerDegree = .12f / 180f;
     float lastCut, lastLoad, lastLift, initialAim, bestAim, previousAim, minimumLoadedTipY;
     Vector3 alignmentTargetAtStart;
     bool alignmentFinished;
+    ScoopRetentionWindow retention;
+
+    // One instance per scoop episode. A sample represents the physics interval ending at End.
+    public sealed class ScoopRetentionWindow
+    {
+        const float FullRewardM3 = .075f, SuccessM3 = .060f;
+        readonly Queue<(double End, float VolumeM3)> samples = new();
+        double clearSeconds;
+        float lowestTipY = float.PositiveInfinity, bestRetained;
+        internal float BestRetained => bestRetained;
+
+        public float Advance(float dt, float sourceM3, float tipY, bool clear, out bool success)
+        {
+            success = false;
+            lowestTipY = sourceM3 > 0f ? Mathf.Min(lowestTipY, tipY) : float.PositiveInfinity;
+            if (!clear || tipY - lowestTipY < LiftHeight * .999f)
+            {
+                clearSeconds = 0;
+                samples.Clear();
+                return 0f;
+            }
+
+            clearSeconds += dt;
+            samples.Enqueue((clearSeconds, sourceM3));
+            const double timeTolerance = 1e-6; // 100 steps of float 0.02 s span 2 s.
+            if (clearSeconds + timeTolerance < ScoopRetentionSeconds) return 0f;
+            double windowStart = clearSeconds - ScoopRetentionSeconds;
+            while (samples.Count > 1 && samples.Peek().End <= windowStart + timeTolerance)
+                samples.Dequeue();
+            float minM3 = FullRewardM3;
+            foreach (var sample in samples) minM3 = Mathf.Min(minM3, sample.VolumeM3);
+            success = minM3 + RatioEpsilon * FullRewardM3 >= SuccessM3;
+            float retained = minM3 / FullRewardM3;
+            float gain = Mathf.Max(0f, retained - bestRetained);
+            bestRetained = Mathf.Max(bestRetained, retained);
+            return gain;
+        }
+    }
 
     void MeasureScoopAlignment()
     {
@@ -111,23 +151,18 @@ public sealed partial class WorksiteStageEpisode
             if (lift >= .999f) Complete("loaded_lift");
             return reward;
         }
-        // 4A-5 인양 상태 유지. 적재량·높이를 충족한 채 지면과 떨어진 상태를 유지하면 성공한다.
+        // 4A-5: score the A soil that stayed aloft throughout the last two seconds.
         bool clear = Map.Tip.position.y >= Map.SurfaceY(Map.Tip.position) + .08f && !Rig.BucketGrounded;
-        held = loaded && lift >= .999f && clear ? held + dt : 0f;
-        if (held + .0001f < HoldSeconds) return reward;
+        retention ??= new ScoopRetentionWindow();
+        reward += retention.Advance(dt, metrics.payload_a_m3, Map.Tip.position.y, clear, out bool success);
+        if (!success) return reward;
         if (NeedsScoop)
         {
-            // Start 4B at the actual loaded 4A pose. Provenance and terrain continue uninterrupted.
             if (!actionBoundary) return reward;
-            NeedsScoop = false;
-            elapsed = held = 0f;
-            sourceAtDumpStart = metrics.start_dump_load_m3 = metrics.payload_a_m3;
-            retainedAtStart = metrics.deposited_a_m3;
-            priorDelivery = 0f;
-            TargetZone(Map.FillZone);
+            BeginDump(metrics.payload_a_m3, metrics.deposited_a_m3);
             return 0f;
         }
         Complete("loaded_and_lifted");
-        return reward + 1f;
+        return reward;
     }
 }
