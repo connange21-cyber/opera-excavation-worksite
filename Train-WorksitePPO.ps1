@@ -14,7 +14,7 @@ param(
     [switch]$BuildOnly, [switch]$Rebuild,
     [string]$UnityPath,
     [string]$PlayerPath,
-    [ValidateRange(1, 5)] [int]$Phase,
+    [ValidateRange(1, 6)] [int]$Phase,
     [switch]$Fee,
     [ValidateRange(1, 2147483647)] [int]$AdditionalEpisodes,
     [ValidateRange(1, 2147483647)] [int]$SaveEvery = 100,
@@ -28,24 +28,27 @@ if ($Fee) {
     if (!$PSBoundParameters.ContainsKey('Stage')) { $Stage = 'scoop' }
     if (!$PSBoundParameters.ContainsKey('Phase')) { $Phase = if ($Stage -eq 'dump') { 1 } else { 5 } }
     if (!$PSBoundParameters.ContainsKey('EvalEvery')) { $EvalEvery = 0 }
-    $supported = ($Stage -eq 'scoop' -and $Phase -eq 5) -or ($Stage -eq 'dump' -and $Phase -eq 1)
+    $supported = ($Stage -eq 'scoop' -and $Phase -in 5,6) -or ($Stage -eq 'dump' -and $Phase -eq 1)
     if (!$supported -or $AutoAdvance) {
-        throw 'Unity FEE training is available for scoop 4A-5 and dump 4B-1.'
+        throw 'Unity FEE training is available for scoop 4A-5 and 4A-6, and dump 4B-1.'
     }
     if (!$BuildOnly) {
         if (!$AdditionalEpisodes -or $PSBoundParameters.ContainsKey('Episodes')) { throw 'Use -AdditionalEpisodes <count> for Unity FEE training.' }
-        if ($Stage -eq 'scoop' -and !$ResumeFrom) { throw 'For 4A-5, specify -ResumeFrom <FEE scoop policy.bin>.' }
+        if ($Stage -eq 'scoop' -and !$ResumeFrom) { throw 'Specify -ResumeFrom <FEE scoop policy.bin>.' }
         if ($Stage -eq 'dump' -and !$ResumeFrom -and !$Scoop) { throw 'For a new 4B-1 policy, specify -Scoop <FEE scoop policy.bin>.' }
     }
 } elseif (!$EvalEvery -or $AdditionalEpisodes -or $FeeSettings -or $PSBoundParameters.ContainsKey('SaveEvery')) {
     throw 'AdditionalEpisodes, FeeSettings, SaveEvery and EvalEvery=0 require -Fee.'
 }
 $stagePhases = @{ drive=2; pivot=3; move=1; scoop=5; dump=2 }
+if ($Fee -and $Stage -eq 'scoop') { $stagePhases.scoop = 6 }
 if ($Phase -gt $stagePhases[$Stage]) { throw "Stage $Stage has $($stagePhases[$Stage]) phases." }
 if ($Phase -and $AutoAdvance) { throw 'Use -Phase to train one numbered step, or -AutoAdvance to follow the curriculum.' }
 $customPlayer = [bool]$PlayerPath
 if (!$PlayerPath) {
-    $buildFolder = if ($Fee) { 'Builds/WorksiteFEE/vt-6-11' } else { 'Builds/WorksitePPO' }
+    $buildFolder = if ($Fee -and $Phase -eq 6) { 'Builds/WorksiteFEE/scoop-deliver' }
+        elseif ($Fee) { 'Builds/WorksiteFEE/vt-6-11' }
+        else { 'Builds/WorksitePPO' }
     $PlayerPath = Join-Path (Join-Path $PSScriptRoot $buildFolder) 'WorksitePpoPlayer.exe'
 }
 if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
@@ -132,7 +135,7 @@ $buildId = if ($Fee) {
     $materialHashes = foreach ($script in $materialScripts) {
         (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot "Assets/Scripts/$script.cs")).Hash
     }
-    "worksite-ver5-fee-165x29-4a5-4b1-$machineHash-$soilHash-$($materialHashes -join '-')-$scoopHash"
+    "worksite-fee-165x29-4a5-4a6-4b1-$machineHash-$soilHash-$($materialHashes -join '-')-$scoopHash"
 } else {
     "worksite-v4-158x27-200ms-drive-park-axis-r10-$machineHash-$scoopHash"
 }

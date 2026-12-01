@@ -25,6 +25,7 @@ public sealed class WorksitePpoPreview : EditorWindow
         {
             var name = names[i] switch {
                 "heading_align" => "방향 정렬 (±0.5° · 2초 유지)",
+                "scoop_and_deposit" => "굴착·성토 통합",
                 "deposit" when fee => $"성토 (적재 접근 +{WorksiteStageEpisode.DumpApproachMaxReward:0.##}점까지 · {WorksiteStageEpisode.DumpFraction:0%} 전달 시 +1점)",
                 _ => names[i]
             };
@@ -92,6 +93,8 @@ public sealed class WorksitePpoPreview : EditorWindow
     bool Required(int index) => mode == 5 || mode == index ||
         (mode == WorksiteJob.MoveIndex && index < 2) || (mode == 4 && index == 3);
 
+    bool ScoopDeliverSelected => fee && Modes[mode] == "scoop" && phaseIndex + 1 == WorksiteJob.ScoopDeliverPhase;
+
     void OnGUI()
     {
         bool playing = EditorApplication.isPlayingOrWillChangePlaymode;
@@ -130,7 +133,10 @@ public sealed class WorksitePpoPreview : EditorWindow
             {
                 var phases = (fee ? FeePhaseLabels : PhaseLabels)[mode];
                 if (phaseIndex < 0 || phaseIndex >= phases.Length) phaseIndex = 0;
-                phaseIndex = EditorGUILayout.Popup("시연할 보상 단계", phaseIndex, phases);
+                int selectedPhase = EditorGUILayout.Popup("시연할 보상 단계", phaseIndex, phases);
+                bool phaseChanged = selectedPhase != phaseIndex;
+                phaseIndex = selectedPhase;
+                if (phaseChanged && ScoopDeliverSelected) useArchivedFeeSettings = true;
             }
             if (mode == FinalMode)
             {
@@ -155,6 +161,12 @@ public sealed class WorksitePpoPreview : EditorWindow
                         string previous = checkpoints[i];
                         string folder = File.Exists(previous) ? Path.GetDirectoryName(previous) :
                             Path.Combine(Path.GetDirectoryName(Application.dataPath), "UserSettings");
+                        if (ScoopDeliverSelected)
+                        {
+                            string runs = Path.Combine(Path.GetDirectoryName(Application.dataPath),
+                                "UserSettings", "WorksiteFEE", "runs", "4A-6");
+                            if (Directory.Exists(runs)) folder = runs;
+                        }
                         string picked = EditorUtility.OpenFilePanel(WorksiteJob.Stages[i], folder, "bin");
                         if (picked.Length != 0) checkpoints[i] = picked;
                     }

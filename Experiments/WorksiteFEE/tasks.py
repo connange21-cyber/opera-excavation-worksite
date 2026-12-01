@@ -6,6 +6,7 @@ from Experiments.IsaacPivot.drive_task import DriveTask, footprint_distance
 from Experiments.IsaacPivot.move_task import MoveTask
 from Experiments.IsaacPivot.observations import marker_heading_error
 from Experiments.IsaacPivot.soil_task import SoilTask
+from Experiments.IsaacPivot.soil_task_model import BUCKET_CAPACITY_M3
 from Experiments.IsaacPivot.task import FEE_HEADING_HOLD_SECONDS, FEE_HEADING_TOLERANCE_DEG, PHYSICS_DT, PivotTask
 from .fee_model import sample_mound_height
 
@@ -92,11 +93,14 @@ class FeeMove(LoadObservations, MoveTask):
 class FeeSoil(LoadObservations, SoilTask):
     dump_success_bonuses = {1: 1.}
     dump_approach_scale = .30
+    dump_handoff_min_m3 = .045
+    learns_scoop_and_dump = False
 
     def __init__(self, world, num_envs, device, seconds, goal, seed, *, stage, phase, scoop_policy=None):
         super().__init__(world, num_envs, device, seconds, goal, seed,
                          stage=stage, phase=phase, scoop_policy=scoop_policy)
-        if stage == "dump":
+        self.records_dump_metrics = stage == "dump" or self.learns_scoop_and_dump
+        if self.records_dump_metrics:
             self.initial_dump_distance = torch.zeros_like(self.time)
             self.best_dump_distance = torch.zeros_like(self.time)
             self.dump_approach_reward = torch.zeros_like(self.time)
@@ -104,20 +108,20 @@ class FeeSoil(LoadObservations, SoilTask):
 
     def _spawn(self, ids):
         super()._spawn(ids)
-        if self.stage == "dump":
+        if self.records_dump_metrics:
             for field in (self.initial_dump_distance, self.best_dump_distance,
                           self.dump_approach_reward, self.peak_dump_entry_load_m3):
                 field[ids] = 0.
 
-    def _start_dump(self, ids):
-        super()._start_dump(ids)
+    def _begin_deposit(self, ids):
+        super()._begin_deposit(ids)
         distance = footprint_distance(self.s["tip_position"][ids], self.fill[ids], self.soil.box_width)
         self.initial_dump_distance[ids] = self.best_dump_distance[ids] = distance
         self.dump_approach_reward[ids] = 0.
         self.peak_dump_entry_load_m3[ids] = torch.where(distance == 0, self.payload_a_m3[ids], 0.)
 
-    def _dump_reward(self, valid):
-        gain, success = super()._dump_reward(valid)
+    def _dump_reward(self, valid, *, phase=None):
+        gain, success = super()._dump_reward(valid, phase=phase)
         distance = footprint_distance(self.s["tip_position"], self.fill, self.soil.box_width)
         # Consume newly crossed distance even with an empty bucket. Reloading or
         # re-entering the same stretch must never earn a second approach payment.
@@ -148,3 +152,27 @@ class FeeSoil(LoadObservations, SoilTask):
             sample_mound_height(world.settings, world.material_seed, episode)
             for episode in range(first, first + len(layout_height))
         ])
+
+
+class FeeScoopDeliver(FeeSoil):
+    """The same trainable scoop actor operates from empty bucket through deposition."""
+
+    scoop_goals = (*FeeSoil.scoop_goals, "source_retained_in_B")
+    learns_scoop_and_dump = True
+    lift_load_fraction = FeeSoil.dump_handoff_min_m3 / BUCKET_CAPACITY_M3
+
+    @property
+    def scoop_retention_min_m3(self):
+        return self.dump_handoff_min_m3
+
+    def _task_reward(self, action_boundary):
+        digging = self.active & (self.start_dump_load_m3 == 0.)
+        delivering = self.active & ~digging
+        scoop_gain, ready = self._scoop_reward(digging)
+        dump_gain, success = self._dump_reward(delivering, phase=1)
+        if action_boundary:
+            ids = ready.nonzero().flatten()
+            if ids.numel():
+                self._begin_deposit(ids)
+        gain = torch.where(digging, scoop_gain, torch.where(delivering, dump_gain, 0.))
+        return gain, success

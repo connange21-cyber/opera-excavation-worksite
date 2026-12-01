@@ -22,6 +22,8 @@ public sealed partial class WorksiteStageEpisode
     public bool Settling { get; private set; } = true;
     public bool NeedsScoop { get; private set; }
     public bool Success { get; private set; }
+    internal bool CombinedScoopDelivery => site.FeeEnabled && stage == "scoop" && phase == WorksiteJob.ScoopDeliverPhase;
+    internal bool DeliveringScoopLoad => CombinedScoopDelivery && sourceAtDumpStart > 0f;
     public bool Done => End != null;
     public string End { get; private set; }
     public string MetricsJson => JsonUtility.ToJson(metrics);
@@ -45,7 +47,7 @@ public sealed partial class WorksiteStageEpisode
         {
             var names = WorksiteJob.PhaseNames(stage, site.FeeEnabled);
             // Older/manual preview settings omit phase and demonstrate the complete skill.
-            this.phase = phase == 0 ? names.Length : phase;
+            this.phase = phase == 0 ? (stage == "scoop" ? WorksiteJob.ScoopHoldPhase : names.Length) : phase;
             if (this.phase < 1 || this.phase > names.Length) throw new ArgumentOutOfRangeException(nameof(phase));
             PhaseName = names[this.phase - 1];
         }
@@ -182,6 +184,7 @@ public sealed partial class WorksiteStageEpisode
                 metrics.deposited_a_m3 = (float)Map.Soil.TrainingRetainedCutSourceM3;
                 if (stage == "combined") reward = 0f;
                 else if (stage == "final") reward = FinalReward(dt, payload, actionBoundary);
+                else if (DeliveringScoopLoad) reward = DumpReward();
                 else if (stage == "scoop" || NeedsScoop) reward = ScoopReward(dt, payload, actionBoundary);
                 else reward = DumpReward();
                 break;

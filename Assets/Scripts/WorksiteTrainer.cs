@@ -50,6 +50,8 @@ public static class WorksiteTrainer
         // One cumulative policy episode per mastered reward component (zero = not yet mastered).
         public int[] phasePassedAt;
         public Settings settings;
+        public bool TracksFeeDelivery => settings.fee &&
+            (stage == "dump" || stage == "scoop" && phase == WorksiteJob.ScoopDeliverPhase);
     }
 
     [Serializable]
@@ -84,9 +86,9 @@ public static class WorksiteTrainer
         int first = WorksiteJob.StageIndex(settings.stage);
         if (settings.fee && (!WorksiteJob.SupportsFeeTraining(settings.stage, settings.phase) || settings.autoAdvance ||
             settings.additionalEpisodes < 1 || settings.saveEvery < 1))
-            throw new ArgumentException("Unity FEE training requires 4A-5 or 4B-1 and positive additionalEpisodes and saveEvery.");
+            throw new ArgumentException("Unity FEE training requires 4A-5, 4A-6 or 4B-1 and positive additionalEpisodes and saveEvery.");
         if (settings.fee && settings.stage == "scoop" && string.IsNullOrWhiteSpace(settings.resumeFrom))
-            throw new ArgumentException("Unity 4A-5 fine-tuning requires a FEE scoop checkpoint.");
+            throw new ArgumentException("Unity scoop fine-tuning requires a FEE scoop checkpoint.");
         var stagePhases = WorksiteJob.PhaseNames(settings.stage, settings.fee);
         if (settings.phase < 0 || settings.phase > stagePhases.Length)
             throw new ArgumentException($"Phase must be 1–{stagePhases.Length} for {settings.stage}. Omit it to follow the curriculum.");
@@ -186,8 +188,8 @@ public static class WorksiteTrainer
                 if (stage == "scoop" && prior.scoopAlignmentRule != ScoopAlignmentRule && info.phasePassedAt?.Length > 0)
                     info.phasePassedAt[0] = 0;
                 // Phase five previously tested a half-second hold. Preserve earlier phase results.
-                if (stage == "scoop" && prior.scoopHoldRule != ScoopHoldRule && info.phasePassedAt?.Length == 5)
-                    info.phasePassedAt[4] = 0;
+                if (stage == "scoop" && prior.scoopHoldRule != ScoopHoldRule && info.phasePassedAt?.Length >= WorksiteJob.ScoopHoldPhase)
+                    info.phasePassedAt[WorksiteJob.ScoopHoldPhase - 1] = 0;
                 RestorePhase(info, stage, committed, settings.phase);
                 // Repeating or revisiting an earlier step starts a new branch of this policy.
                 // Later evaluations of the parent do not certify the weights we are about to update.
@@ -204,7 +206,7 @@ public static class WorksiteTrainer
                 using var episodes = NewCsv(csv,
                     "episode,reward,success,end,distance_m,bearing_error_deg,payload_a_m3,deposited_a_m3,cut_m3,peak_lift_m,start_dump_load_m3,elapsed_s,phase,phase_name,phase_score,step_id,layout_seed,initial_distance_m,initial_bearing_deg,pivot_rear_contact,pivot_edge_contacts,pivot_rear_contact_reward,pivot_edge_penalty,scoop_aim_progress_reward,scoop_aim_worsening_penalty,pivot_side_tilt_penalty,scoop_anchored_aim_deg,scoop_live_aim_deg,scoop_cut_radius_m,scoop_chassis_stopped" +
                     (settings.fee ? ",unit_weight_kn_m3,density_kg_m3,cohesion_pa,phi_deg,delta_rad" : "") +
-                    (settings.fee && stage == "dump" ? ",dump_approach_reward,peak_dump_entry_load_m3" : ""));
+                    (info.TracksFeeDelivery ? ",dump_approach_reward,peak_dump_entry_load_m3" : ""));
                 using var evaluations = NewCsv(Path.Combine(directory, "evaluations.csv"), "episode,successes,trials,success_rate,passed,phase,phase_name,mean_phase_score,step_id,gate_metric,gate_threshold");
                 bool paused = false;
                 int milestone = settings.fee ? settings.saveEvery : Milestone;
@@ -219,6 +221,8 @@ public static class WorksiteTrainer
                     var trajectories = results.Select(r => r.steps).ToList();
                     if (settings.fee && stage == "dump")
                         Debug.Log($"WORKSITE 4B-1 episode={committed + count} handoffs={results.Count(r => r.metrics.start_dump_load_m3 > 0)}/{count} rollouts={trajectories.Count(steps => steps.Count > 0)}/{count}");
+                    if (info.TracksFeeDelivery && stage == "scoop")
+                        Debug.Log($"WORKSITE 4A-6 episode={committed + count} qualified={results.Count(r => r.metrics.start_dump_load_m3 > 0)}/{count} successes={results.Count(r => r.success)}/{count}");
                     model.Train(trajectories, count);
                     for (int j = 0; j < count; j++)
                     {
@@ -335,6 +339,9 @@ public static class WorksiteTrainer
                                            "zone_area_scale", "zone_min_gap_m", "mound_radius_scale", "pit_depth_scale",
                                            "swing_rate_deg_s", "turn_rate_deg_s", "match_track_turn_rate" })
                 sourceSettings[key] = training[key]?.DeepClone() ?? throw new InvalidDataException($"Training soil is missing {key}.");
+            if (settings.stage == "scoop" && settings.phase == WorksiteJob.ScoopDeliverPhase &&
+                !sourceSettings.ContainsKey("mound_height_m"))
+                sourceSettings["mound_height_m"] = training["mound_height_m"]?.DeepClone();
             soil = sourceSettings.ToJsonString();
         }
         AtomicText(Path.Combine(suite, "fee-settings.json"), soil);
@@ -393,7 +400,7 @@ public static class WorksiteTrainer
             $"{episode},{r.totalReward:R},{(r.success ? 1 : 0)},{reason},{m.distance_m:R},{m.bearing_error_deg:R},{m.payload_a_m3:R},{m.deposited_a_m3:R},{m.cut_m3:R},{m.peak_lift_m:R},{m.start_dump_load_m3:R},{m.elapsed_s:R},{info.phase},{info.phaseName},{m.phase_score:R},{info.stepId},{layoutSeed},{m.initial_distance_m:R},{m.initial_bearing_deg:R},{(m.pivot_rear_contact ? 1 : 0)},{m.pivot_edge_contacts},{m.pivot_rear_contact_reward:R},{m.pivot_edge_penalty:R},{m.scoop_aim_progress_reward:R},{m.scoop_aim_worsening_penalty:R},{m.pivot_side_tilt_penalty:R},{m.scoop_anchored_aim_deg:R},{m.scoop_live_aim_deg:R},{m.scoop_cut_radius_m:R},{(m.scoop_chassis_stopped ? 1 : 0)}"));
         if (info.settings.fee)
             writer.Write(FormattableString.Invariant($",{m.unit_weight_kn_m3:R},{m.density_kg_m3:R},{m.cohesion_pa:R},{m.phi_deg:R},{m.delta_rad:R}"));
-        if (info.settings.fee && info.stage == "dump")
+        if (info.TracksFeeDelivery)
             writer.Write(FormattableString.Invariant($",{m.dump_approach_reward:R},{m.peak_dump_entry_load_m3:R}"));
         writer.WriteLine();
     }

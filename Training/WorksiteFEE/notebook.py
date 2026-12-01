@@ -13,7 +13,7 @@ _isaac_python, _run_isaac, _policy_file = (_shared[k] for k in ("_isaac_python",
 RESULTS = ROOT / "UserSettings/WorksiteFEE"
 STAGES = {
     "1-1": "drive", "1-2": "drive", "2-1": "pivot",
-    "3-1": "move", **{f"4A-{i}": "scoop" for i in range(1, 6)}, "4B-1": "dump", "5-1": "final",
+    "3-1": "move", **{f"4A-{i}": "scoop" for i in range(1, 7)}, "4B-1": "dump", "5-1": "final",
 }
 FINAL_SOURCES = {"move": ("3-1", ("drive", "pivot")), "dump": ("4B-1", ("scoop",))}
 
@@ -31,8 +31,7 @@ def _settings_arg(path):
     return ["--fee-settings", str(path)]
 
 
-def _latest_final_child(stage):
-    step, dependencies = FINAL_SOURCES[stage]
+def _latest_fee_policy(step, dependencies=()):
     folders = sorted((RESULTS / "runs" / step).glob("*/policy.bin"), reverse=True)
     for policy in folders:
         folder = policy.parent
@@ -48,6 +47,10 @@ def _latest_final_child(stage):
     return None
 
 
+def _latest_final_child(stage):
+    return _latest_fee_policy(*FINAL_SOURCES[stage])
+
+
 def run_unity_scoop(*, policy=None, additional_episodes=1000, workers=4, batch_size=16,
                     seconds=120, speed=100, seed=42, save_every=100, eval_every=0, settings=None,
                     rebuild=False):
@@ -61,6 +64,19 @@ def _unity_scoop_source(policy):
     isaac_runs = RESULTS / "runs/4A-5"
     initialdir = isaac_runs if isaac_runs.is_dir() else ROOT / "Training/WorksiteFEE/Examples/scoop"
     return _policy_file(policy, "4A-5 FEE scoop", initialdir=initialdir)
+
+
+def run_unity_scoop_deliver(*, policy=None, additional_episodes=1000, workers=4, batch_size=16,
+                            seconds=60, speed=100, seed=42, save_every=100, eval_every=0, settings=None,
+                            rebuild=False):
+    """Fine-tune one FEE scoop policy across all of Unity 4A-6."""
+    if policy is None:
+        policy = _latest_fee_policy("4A-6")
+    runs = RESULTS / "runs/4A-6"
+    initialdir = runs if runs.is_dir() else ROOT / "Training/WorksiteFEE/Examples/scoop"
+    source = _policy_file(policy, "4A-6 FEE scoop", initialdir=initialdir)
+    return _run_unity_fee("scoop", 6, source, None, additional_episodes, workers, batch_size,
+                          seconds, speed, seed, save_every, eval_every, settings, rebuild)
 
 
 def run_unity_dump(*, scoop_policy=None, policy=None, additional_episodes=1000, workers=4, batch_size=16,
@@ -110,8 +126,11 @@ def run_stage(*, step, mode="train", policy=None, children=None, envs=4, episode
     stage = STAGES[step]
     preview = mode == "preview"
     curriculum = auto_advance and not preview
-    if curriculum and stage != "scoop":
+    if curriculum and (stage != "scoop" or step == "4A-6"):
         raise ValueError("자동 승급을 사용하려면 STEP을 4A-1부터 4A-5 중에서 선택하세요.")
+    if step == "4A-6" and not preview and policy is None:
+        init_dir = RESULTS / "runs" / "4A-5"
+        policy = _policy_file(_latest_fee_policy("4A-5"), "4A-5 FEE", initialdir=init_dir)
     primary = _policy_file(policy, f"FEE {stage}") if preview or policy else None
     folder = _new_folder(RESULTS / "launches" / step)
     receipt = folder / "completed.json"

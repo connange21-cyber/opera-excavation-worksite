@@ -155,7 +155,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         if (final && (!preview || !settings.fee))
             throw new InvalidOperationException("5-1은 Unity FEE 시연에서 선택할 수 있습니다.");
         if (settings.fee && !preview && !WorksiteJob.SupportsFeeTraining(settings.stage, settings.phase))
-            throw new InvalidOperationException("Unity FEE training supports 4A-5 and 4B-1.");
+            throw new InvalidOperationException("Unity FEE training supports 4A-5, 4A-6 and 4B-1.");
         string feePolicy = preview && settings.useCurrentFeeSettings && !final ? null :
             (combined ? settings.move : settings.policy);
         site.SetFeeEnabled(settings.fee, settings.materialEpisode, feePolicy);
@@ -192,7 +192,8 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         selectedSkill = finalChoice = -1;
         totalReward = decisionIn = primitiveIn = 0;
         simulatedStep = creditLastTick = false;
-        Status = combined ? "combined" : settings.stage + " / " + episode.PhaseName;
+        Status = episode.CombinedScoopDelivery ? "4A-6 / A 굴착·적재" :
+            combined ? "combined" : settings.stage + " / " + episode.PhaseName;
         if (combined) SelectSkill("move");
         // The next job is accepted in Update. Already scheduled FixedUpdates still run
         // after Finish pauses the world, so shrink the catch-up window as the worker accelerates.
@@ -241,6 +242,7 @@ public sealed class WorksitePpoWorker : MonoBehaviour
             decisionIn -= dt;
             primitiveIn -= dt;
             bool settling = episode.Settling;
+            bool delivering = episode.DeliveringScoopLoad;
             float reward = episode.Tick(dt, primitiveIn <= .0001f);
             if (creditLastTick)
             {
@@ -253,6 +255,8 @@ public sealed class WorksitePpoWorker : MonoBehaviour
             }
             if (preview)
             {
+                if (!delivering && episode.DeliveringScoopLoad)
+                    Status = "4A-6 / B 운반·성토";
                 if (settling)
                 {
                     if (!episode.Settling) PreviewStatistics.StartRound(previewSite.ExcavatedAtALitres, previewSite.NetFillAtBLitres);

@@ -5,6 +5,7 @@ public sealed partial class WorksiteStageEpisode
 {
     public const float ScoopFillRatio = .8f, LiftHeight = .15f;
     public const float ScoopRetentionSeconds = 2f;
+    const float ScoopDeliveryLoadM3 = .045f;
     const float AlignProgressPerDegree = .60f / 180f, AlignWorseningCostPerDegree = .12f / 180f;
     float lastCut, lastLoad, lastLift, initialAim, bestAim, previousAim, minimumLoadedTipY;
     Vector3 alignmentTargetAtStart;
@@ -14,11 +15,14 @@ public sealed partial class WorksiteStageEpisode
     // One instance per scoop episode. A sample represents the physics interval ending at End.
     public sealed class ScoopRetentionWindow
     {
-        const float FullRewardM3 = .075f, SuccessM3 = .060f;
+        const float FullRewardM3 = .075f;
         readonly Queue<(double End, float VolumeM3)> samples = new();
+        readonly float requiredLoadM3;
         double clearSeconds;
         float lowestTipY = float.PositiveInfinity, bestRetained;
         internal float BestRetained => bestRetained;
+
+        public ScoopRetentionWindow(float requiredLoadM3 = .060f) => this.requiredLoadM3 = requiredLoadM3;
 
         public float Advance(float dt, float sourceM3, float tipY, bool clear, out bool success)
         {
@@ -40,7 +44,7 @@ public sealed partial class WorksiteStageEpisode
                 samples.Dequeue();
             float minM3 = FullRewardM3;
             foreach (var sample in samples) minM3 = Mathf.Min(minM3, sample.VolumeM3);
-            success = minM3 + RatioEpsilon * FullRewardM3 >= SuccessM3;
+            success = minM3 + RatioEpsilon * FullRewardM3 >= requiredLoadM3;
             float retained = minM3 / FullRewardM3;
             float gain = Mathf.Max(0f, retained - bestRetained);
             bestRetained = Mathf.Max(bestRetained, retained);
@@ -68,8 +72,8 @@ public sealed partial class WorksiteStageEpisode
 
     float ScoopReward(float dt, float totalPayload, bool actionBoundary)
     {
-        // A 4B worker always runs the entire learned scoop to prepare a real load.
-        int scoopPhase = NeedsScoop ? WorksiteJob.PhaseNames("scoop").Length : phase;
+        // 4B setup and 4A-6 both score the full scoop before using the delivery reward.
+        int scoopPhase = NeedsScoop || CombinedScoopDelivery ? WorksiteJob.ScoopHoldPhase : phase;
         float capacity = site.BucketVolumeM3;
         float reward = 0f;
         bool empty = totalPayload <= .001f;
@@ -136,7 +140,8 @@ public sealed partial class WorksiteStageEpisode
         }
         // 4A-4 적재 상태 인양. 적재량 기준을 채운 뒤 올라온 버킷 끝 높이를 측정한다.
         float lift = 0f;
-        bool loaded = load + RatioEpsilon >= ScoopFillRatio;
+        float liftLoadFraction = CombinedScoopDelivery ? ScoopDeliveryLoadM3 / capacity : ScoopFillRatio;
+        bool loaded = load + RatioEpsilon >= liftLoadFraction;
         if (loaded)
         {
             minimumLoadedTipY = Mathf.Min(minimumLoadedTipY, Map.Tip.position.y);
@@ -153,14 +158,14 @@ public sealed partial class WorksiteStageEpisode
         }
         // 4A-5: score the A soil that stayed aloft throughout the last two seconds.
         bool clear = Map.Tip.position.y >= Map.SurfaceY(Map.Tip.position) + .08f && !Rig.BucketGrounded;
-        retention ??= new ScoopRetentionWindow();
+        retention ??= CombinedScoopDelivery ? new ScoopRetentionWindow(ScoopDeliveryLoadM3) : new ScoopRetentionWindow();
         reward += retention.Advance(dt, metrics.payload_a_m3, Map.Tip.position.y, clear, out bool success);
         if (!success) return reward;
-        if (NeedsScoop)
+        if (NeedsScoop || CombinedScoopDelivery)
         {
             if (!actionBoundary) return reward;
             BeginDump(metrics.payload_a_m3, metrics.deposited_a_m3);
-            return 0f;
+            return CombinedScoopDelivery ? reward : 0f;
         }
         Complete("loaded_and_lifted");
         return reward;

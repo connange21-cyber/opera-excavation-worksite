@@ -13,7 +13,7 @@ public sealed partial class WorksiteStageEpisode
         NeedsScoop = false;
         held = 0f;
         if (stage == "final") finalEarthTime = 0f;
-        else elapsed = 0f;
+        else if (!CombinedScoopDelivery) elapsed = 0f;
         if (stage != "final" || sourceAtDumpStart <= 0f)
         {
             sourceAtDumpStart = metrics.start_dump_load_m3 = sourceM3;
@@ -49,11 +49,11 @@ public sealed partial class WorksiteStageEpisode
 
     float DumpReward()
     {
-        // 4B-1 절토부 흙 전달량. 성토부에 새로 남은 절토부 출처 흙을 계산한다.
+        // 성토부에 새로 남은 절토부 출처 흙을 계산한다.
         float fraction = Mathf.Clamp01((metrics.deposited_a_m3 - retainedAtStart) / sourceAtDumpStart);
         float gain = fraction - priorDelivery;
         priorDelivery = fraction;
-        if (phase == 1) metrics.phase_score = Mathf.Clamp01(fraction / DumpFraction);
+        if (phase == 1 || CombinedScoopDelivery) metrics.phase_score = Mathf.Clamp01(fraction / DumpFraction);
         if (site.FeeEnabled) gain += LoadedApproachReward();
         if (fraction + RatioEpsilon >= DumpFraction)
         {

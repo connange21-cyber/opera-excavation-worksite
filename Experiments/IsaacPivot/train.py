@@ -35,6 +35,7 @@ STEPS = {
     "2-3": ("pivot", 3, "land"), "3-1": ("move", 1, "park"),
     "4A-1": ("scoop", 1, "align"), "4A-2": ("scoop", 2, "cut"), "4A-3": ("scoop", 3, "load"),
     "4A-4": ("scoop", 4, "lift"), "4A-5": ("scoop", 5, "hold"),
+    "4A-6": ("scoop", 6, "scoop_and_deposit"),
     "4B-1": ("dump", 1, "deposit"), "4B-2": ("dump", 2, "deliver"),
     "5-1": ("final", 1, "move_and_earthwork"),
 }
@@ -119,6 +120,9 @@ def make_task(world, args, run_dir=None):
     elif args.stage == "final":
         from Experiments.WorksiteFEE.final_task import FeeFinal
         task = FeeFinal(*task_args, experts)
+    elif args.step == "4A-6":
+        from Experiments.WorksiteFEE.tasks import FeeScoopDeliver
+        task = FeeScoopDeliver(*task_args, stage="scoop", phase=args.phase)
     elif args.stage in SOIL_STAGES:
         task = SoilTask(*task_args, stage=args.stage, phase=args.phase, scoop_policy=experts.get("scoop"))
     else:
@@ -255,6 +259,8 @@ def train(world, args, *, mastery=None):
     device = torch.device(args.device)
     torch.manual_seed(args.seed)
     fee = getattr(args, "fee", False)
+    combined_earthwork = args.step == "4A-6"
+    records_deposit = args.stage == "dump" or combined_earthwork
     policy = WorksitePolicy(args.stage, fee=fee).to(device)
     start = load_unity(args.resume, policy) if args.resume else 0
     optimizer = torch.optim.Adam(policy.parameters(), lr=args.lr)
@@ -302,14 +308,21 @@ def train(world, args, *, mastery=None):
                                                                "max(initial_abs_error, tolerance_deg)",
                                                progress_scale=1.0, undefined_bearing="skip and keep last valid error",
                                                success_reward=1.0, required_hold_s=FEE_HEADING_HOLD_SECONDS)
-        if args.stage == "dump":
-            from .soil_task import DUMP_SUCCESS_FRACTION
-            cfg["dump_rules"] = dict(progress_reward="change in fraction of handoff A load retained in B",
+        if records_deposit:
+            from .soil_task import DUMP_SUCCESS_FRACTION, SCOOP_RETENTION_SECONDS
+            cfg["dump_rules"] = dict(progress_reward="change in fraction of the reference A load retained in B",
                                      approach_reward="new closest horizontal blade-tip distance to the B footprint, "
-                                                     "as a fraction of handoff distance weighted by remaining A load fraction",
+                                                     "as a fraction of its initial value weighted by remaining A load fraction",
                                      approach_reward_max=task.dump_approach_scale,
                                      success_fraction=DUMP_SUCCESS_FRACTION,
-                                     success_reward=task.dump_success_bonuses[task.phase])
+                                     success_reward=task.dump_success_bonuses[1])
+            if combined_earthwork:
+                cfg["dump_rules"].update(qualified_min_load_m3=task.scoop_retention_min_m3,
+                                         retention_seconds=SCOOP_RETENTION_SECONDS,
+                                         actor="one trainable policy for the entire episode",
+                                         episode_clock="continuous")
+            else:
+                cfg["dump_rules"]["handoff_min_load_m3"] = task.dump_handoff_min_m3
         if args.stage == "final":
             cfg["final_rules"] = dict(options=["move", "earthwork"], child_policies_frozen=True,
                                       map_side_m=64., zone_min_gap_m=world.settings["zone_min_gap_m"],
@@ -337,7 +350,7 @@ def train(world, args, *, mastery=None):
             extra_columns = ("teeth_contact_s", "turn_stop_s")
         elif args.stage in SOIL_STAGES:
             extra_columns = SOIL_METRICS
-            if fee and args.stage == "dump":
+            if fee and records_deposit:
                 extra_columns += FEE_DUMP_METRICS
             if args.stage == "final":
                 extra_columns += FINAL_METRICS
@@ -423,9 +436,10 @@ def train(world, args, *, mastery=None):
                 handle.flush()
                 mean_reward = sum(row[0] for row in stats) / len(stats)
                 setup_summary = ""
-                if args.stage == "dump":
-                    handed_off = task.start_dump_load_m3[finished].count_nonzero().item()
-                    setup_summary = f" | scoop handoffs {handed_off}/{len(stats)}"
+                if records_deposit:
+                    loaded = task.start_dump_load_m3[finished].count_nonzero().item()
+                    load_label = "qualified loads" if combined_earthwork else "scoop handoffs"
+                    setup_summary = f" | {load_label} {loaded}/{len(stats)}"
                 if mastery is not None:
                     setup_summary = (f" | {args.step} full-score successes "
                                      f"{mastery.full_score_successes}/{len(mastery.window)} "
@@ -549,6 +563,8 @@ def arguments(argv=None):
         parser.error("FEE dump uses --step 4B-1. Existing FEE dump policies can be used with this step.")
     if args.step == "5-1" and not args.fee:
         parser.error("Step 5-1 requires --fee.")
+    if args.step == "4A-6" and not args.fee:
+        parser.error("Step 4A-6 requires --fee.")
     if args.receipt and args.receipt.exists():
         parser.error(f"Receipt already exists: {args.receipt}")
     if args.fee_settings and not args.fee:
@@ -566,7 +582,7 @@ def arguments(argv=None):
         if not (all(math.isfinite(v) for v in args.preview_soil)
                 and unit_weight > 0 and cohesion >= 0 and 0 <= friction < 90):
             parser.error("Preview soil needs finite unit weight > 0 kN/m³, cohesion >= 0 kPa and friction in [0, 90) degrees")
-    if args.auto_advance and (not args.fee or args.stage != "scoop" or args.preview):
+    if args.auto_advance and (not args.fee or args.stage != "scoop" or args.phase > 5 or args.preview):
         parser.error("--auto-advance requires FEE 4A-1 through 4A-5 in training mode")
     if args.simple_turn_test and args.step != "2-2":
         parser.error("--simple-turn-test applies only to step 2-2")

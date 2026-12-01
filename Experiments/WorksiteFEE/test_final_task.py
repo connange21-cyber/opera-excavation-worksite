@@ -50,6 +50,7 @@ class FinalTaskTest(unittest.TestCase):
 
     def test_handoff_keeps_clock_and_scoring_requires_a_soil_deposited_after_handoff(self):
         task, world = self.task(2)
+        self.assertAlmostEqual(task.dump_handoff_min_m3, .060)
         task.reset(2)
         task.time[:] = 7.
         task.soil.payload_a_m3[:] = .060

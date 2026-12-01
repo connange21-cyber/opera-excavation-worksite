@@ -11,6 +11,8 @@ from .task import DECIMATION, PHYSICS_DT
 
 
 SCOOP_RETENTION_SECONDS = 2.0
+SCOOP_RETENTION_FRACTION = .8
+SCOOP_RETENTION_MIN_M3 = BUCKET_CAPACITY_M3 * SCOOP_RETENTION_FRACTION
 DUMP_SUCCESS_FRACTION = .70
 
 
@@ -36,22 +38,24 @@ class SoilTask(DriveTask):
                  "loaded_before_alignment", "empty_bucket_aligned", "cut_target", "load_target",
                  "loaded_lift", "loaded_and_lifted", "source_retained_in_B")
     scoop_goals = ("empty_bucket_aligned", "cut_target", "load_target", "loaded_lift", "loaded_and_lifted")
+    lift_load_fraction = SCOOP_RETENTION_FRACTION
     dump_success_bonuses = {1: 0., 2: 1.}
+    dump_handoff_min_m3 = SCOOP_RETENTION_MIN_M3
 
     def __init__(self, world, num_envs, device, seconds, goal, seed, *, stage, phase, scoop_policy=None):
         if stage == "dump":
             if phase not in self.dump_success_bonuses:
                 choices = ", ".join(f"4B-{p}" for p in self.dump_success_bonuses)
                 raise ValueError(f"Available dump steps: {choices}.")
-        elif stage != "scoop" or phase not in range(1, 6):
-            raise ValueError("Select a scoop phase 1–5 or a dump phase.")
+        elif stage != "scoop" or phase not in range(1, len(self.scoop_goals) + 1):
+            raise ValueError(f"Select a scoop phase 1–{len(self.scoop_goals)} or a dump phase.")
         if (stage == "dump") != (scoop_policy is not None):
             raise ValueError("Only the dump stage uses a frozen scoop policy to prepare each load.")
         super().__init__(world, num_envs, device, seconds, goal, seed)
         self.world.soil_enabled = True
         self.stage, self.phase = stage, phase
         self.scoop_policy = scoop_policy.eval() if scoop_policy is not None else None
-        self.scoop_phase = 5 if stage == "dump" else phase
+        self.scoop_phase = 5 if stage == "dump" else min(phase, 5)
         self.success_reason = "source_retained_in_B" if stage == "dump" else self.scoop_goals[phase - 1]
         self.soil = self.create_soil()
         self.fill = torch.zeros_like(self.cut)
@@ -87,6 +91,10 @@ class SoilTask(DriveTask):
     @property
     def learning_mask(self):
         return self.active & ~self.needs_scoop
+
+    @property
+    def scoop_retention_min_m3(self):
+        return self.dump_handoff_min_m3 if self.stage == "dump" else SCOOP_RETENTION_MIN_M3
 
     @property
     def cut_m3(self):
@@ -281,7 +289,7 @@ class SoilTask(DriveTask):
         if self.scoop_phase == 3:
             self.phase_score = torch.where(valid, load, self.phase_score)
             return gain, valid & (load + 1e-6 >= 1)
-        loaded = load + 1e-6 >= .8
+        loaded = load + 1e-6 >= self.lift_load_fraction
         low = torch.where(loaded, torch.minimum(self.minimum_loaded_z, tip[:, 2]), torch.inf)
         self.minimum_loaded_z = torch.where(valid, low, self.minimum_loaded_z)
         lift = ((tip[:, 2] - low) / .15).clamp(0, 1)
@@ -304,25 +312,30 @@ class SoilTask(DriveTask):
         held_load = self.retained_load_window.amin(dim=0)
         improvement = (held_load - self.best_retained_load).clamp_min(0)
         self.best_retained_load += improvement
-        return gain + improvement, valid & (held_load + 1e-6 >= .8)
+        minimum = self.scoop_retention_min_m3 / BUCKET_CAPACITY_M3
+        return gain + improvement, valid & (held_load + 1e-6 >= minimum)
 
     def _start_dump(self, ids):
         self.needs_scoop[ids] = False
+        self.time[ids], self.hold[ids] = 0., 0.
+        self._begin_deposit(ids)
+
+    def _begin_deposit(self, ids):
         self.target[ids] = self.fill[ids]
         self.start_dump_load_m3[ids] = self.payload_a_m3[ids]
         self.retained_at_start[ids] = self.deposited_a_m3[ids]
-        self.time[ids], self.hold[ids] = 0., 0.
         self._reset_reference(ids)
 
-    def _dump_reward(self, valid):
+    def _dump_reward(self, valid, *, phase=None):
+        phase = self.phase if phase is None else phase
         delivered = ((self.deposited_a_m3 - self.retained_at_start) /
                      self.start_dump_load_m3.clamp_min(1e-8)).clamp(0, 1)
         gain = delivered - self.prior_delivery
         self.prior_delivery = torch.where(valid, delivered, self.prior_delivery)
-        if self.phase == 1:
+        if phase == 1:
             self.phase_score = torch.where(valid, (delivered / DUMP_SUCCESS_FRACTION).clamp(0, 1), self.phase_score)
         success = valid & (delivered + 1e-6 >= DUMP_SUCCESS_FRACTION)
-        return gain + self.dump_success_bonuses[self.phase] * success.float(), success
+        return gain + self.dump_success_bonuses[phase] * success.float(), success
 
     def _select_primitives(self, actions):
         if self.scoop_policy is not None:

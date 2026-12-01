@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using UnityEngine;
 
@@ -9,6 +10,8 @@ using UnityEngine;
 public sealed class WorksiteJob
 {
     public const int Inputs = ExcavationWorksite.ObservationCount, MoveIndex = 2;
+    public const int ScoopDeliverPhase = 6;
+    internal const int ScoopHoldPhase = 5;
     public const int PrimitiveActions = StraightDriveTraining.ActionCount * BucketPivotArea.ActionCount;
     public const float PrimitiveDecisionSeconds = .2f;
     public static readonly string[] Stages = { "drive", "pivot", "move", "scoop", "dump" };
@@ -19,6 +22,7 @@ public sealed class WorksiteJob
     };
     static readonly string[] FeePivotPhases = { "heading_align" };
     static readonly string[] FeeDumpPhases = { "deposit" };
+    static readonly string[] FeeScoopPhases = Phases[3].Append("scoop_and_deposit").ToArray();
     public string stage, policy, drive, pivot, move, scoop, dump;
     // Empty preserves the original PPO task. APPO jobs select native, near, medium, or a signed angle.
     public string pivotGoal;
@@ -34,7 +38,7 @@ public sealed class WorksiteJob
     public int ActionCount => fee && stage != "move" ? WorksiteFeeSoil.PrimitiveActions : Actions(stage);
 
     internal static bool SupportsFeeTraining(string stage, int phase) =>
-        (stage, phase) is ("scoop", 5) or ("dump", 1);
+        (stage, phase) is ("scoop", ScoopHoldPhase or ScoopDeliverPhase) or ("dump", 1);
 
     public static int StageIndex(string name)
     {
@@ -56,6 +60,7 @@ public sealed class WorksiteJob
     public static string[] PhaseNames(string stage, bool fee = false) => (fee, stage) switch {
         (true, "pivot") => FeePivotPhases,
         (true, "dump") => FeeDumpPhases,
+        (true, "scoop") => FeeScoopPhases,
         _ => Phases[StageIndex(stage)]
     };
 

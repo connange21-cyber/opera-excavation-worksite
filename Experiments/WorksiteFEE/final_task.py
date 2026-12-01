@@ -4,13 +4,14 @@ import torch
 from torch.nn.functional import normalize
 
 from Experiments.IsaacPivot.observations import observe
-from Experiments.IsaacPivot.soil_task import DUMP_SUCCESS_FRACTION
+from Experiments.IsaacPivot.soil_task import DUMP_SUCCESS_FRACTION, SCOOP_RETENTION_MIN_M3
 from Experiments.IsaacPivot.soil_task_model import BUCKET_CAPACITY_M3
 from Experiments.IsaacPivot.task import DECISION_DT, PHYSICS_DT, SENSORS, SETTLE_DECISIONS
 from .tasks import FeeSoil, _write_marker_bearing
 
 
 class FeeFinal(FeeSoil):
+    dump_handoff_min_m3 = SCOOP_RETENTION_MIN_M3
     primitive_steps = 5
     decision_dt = primitive_steps * DECISION_DT
     stand_off_m = 3.65

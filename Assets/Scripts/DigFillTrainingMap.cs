@@ -217,7 +217,9 @@ public sealed class DigFillTrainingMap : MonoBehaviour
             if (stage != "scoop" || phase >= 2)
             {
                 moundRadius = Draw(.9f, 1.25f);
-                moundHeight = final && fee?.MoundHeightRange is Vector2 range ? Draw(range.x, range.y) : Draw(.55f, 1f);
+                bool usesFeeMoundHeight = final || stage == "scoop" && phase == WorksiteJob.ScoopDeliverPhase;
+                moundHeight = usesFeeMoundHeight && fee?.MoundHeightRange is Vector2 range
+                    ? Draw(range.x, range.y) : Draw(.55f, 1f);
                 moundCenter += mapScale * new Vector3(Draw(-.28f, .28f), 0f, Draw(-.28f, .28f));
                 pitRadius = Draw(.85f, 1.15f);
                 pitDepth = Draw(.55f, 1f);

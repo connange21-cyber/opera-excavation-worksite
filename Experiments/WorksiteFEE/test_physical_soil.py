@@ -8,6 +8,7 @@ from Experiments.IsaacPivot.soil_task_model import CELL_AREA
 from Experiments.IsaacPivot.granular_bucket import from_bucket_local
 from Experiments.IsaacPivot.test_move_task import FixedExpert
 from Experiments.IsaacPivot.test_soil_task import SoilTestWorld
+from Experiments.IsaacPivot.train import arguments, make_task
 from .fee_model import load_settings, sample_mound_height
 from .physical_soil import PhysicalSoil
 from .preview_metrics import PreviewMetrics
@@ -153,6 +154,64 @@ class PhysicsLedgerTest(unittest.TestCase):
         task = FeeSoil(world, 2, "cpu", 1, "unity", 42, stage="dump", phase=phase, scoop_policy=FixedExpert(6))
         task.reset(2)
         return task
+
+    def test_45_litre_handoff_requires_two_seconds_alongside_the_existing_lift(self):
+        task = self.make_dump_task()
+        task.seconds = 4.
+        task.soil.payload_m3.fill_(.060)
+        task.soil.payload_a_m3[:] = torch.tensor([.045, .0449])
+        task.world.tip[:, 2] = task.s["tip_position"][:, 2] = 3.
+        with patch.object(task.soil, "step"):
+            task.step(task.brake)
+            task.world.tip[:, 2] += .16
+            for _ in range(9):
+                task.step(task.brake)
+            self.assertEqual(task.needs_scoop.tolist(), [True, True])
+            task.step(task.brake)
+            self.assertEqual(task.learning_mask.tolist(), [True, False])
+            torch.testing.assert_close(task.start_dump_load_m3, torch.tensor([.045, 0.]))
+            task.soil.retained_a_in_b_m3[0] = .03149
+            self.assertFalse(task.step(task.brake)[2].any())
+            task.soil.retained_a_in_b_m3[0] = .0315
+            self.assertEqual(task.step(task.brake)[2].tolist(), [True, False])
+
+    def test_combined_scoop_keeps_the_same_actions_and_clock_through_deposition(self):
+        world = SoilTestWorld(2)
+        world.scene, world.grain_radius, world.device = self.world.scene, .10, "cpu"
+        world.settings, world.tail = {}, torch.zeros(2, 7)
+        args = arguments(["--fee", "--step", "4A-6", "--device", "cpu", "--seconds", "4"])
+        task = make_task(world, args)
+        self.assertEqual(task.reset(2).shape, (2, 165))
+        self.assertIsNone(task.scoop_policy)
+        self.assertEqual(task.learning_mask.tolist(), [True, True])
+        task.soil.payload_m3.fill_(.060)
+        task.soil.payload_a_m3[:] = torch.tensor([.045, .0449])
+        task.soil.retained_a_in_b_m3.fill_(.009)
+        task.world.tip[:, 2] = task.s["tip_position"][:, 2] = 3.
+        actions = torch.tensor([7, 8])
+        with patch.object(task.soil, "step"):
+            _, reward, done = task.step(actions)
+            self.assertFalse(done.any())
+            self.assertTrue((reward > 0.).all())
+            self.assertEqual(world.last_action.tolist(), [7, 8])
+            task.world.tip[:, 2] += .16
+            for _ in range(9):
+                task.step(actions)
+            self.assertFalse(task.start_dump_load_m3.any())
+            self.assertFalse(task.step(actions)[2].any())
+            torch.testing.assert_close(task.start_dump_load_m3, torch.tensor([.045, 0.]))
+            torch.testing.assert_close(task.time, torch.full((2,), 2.2))
+            torch.testing.assert_close(task.target[0], task.fill[0])
+            torch.testing.assert_close(task.target[1], task.cut[1])
+            self.assertEqual(task.learning_mask.tolist(), [True, True])
+
+            task.soil.retained_a_in_b_m3[0] = .009 + .03149
+            self.assertFalse(task.step(actions.flip(0))[2].any())
+            self.assertEqual(world.last_action.tolist(), [8, 7])
+            task.soil.retained_a_in_b_m3[0] = .009 + .0315
+            _, reward, done = task.step(actions)
+            self.assertEqual(done.tolist(), [True, False])
+            self.assertGreater(reward[0].item(), 1.)
 
     def test_loaded_approach_pays_for_new_ground_only_and_leaves_success_to_deposition(self):
         task = self.make_dump_task()

@@ -10,6 +10,7 @@ Isaac Lab에서 하나의 정책으로 여러 굴삭기를 병렬 제어하며 �
 | 2-1 방향 정렬 | `pivot` | 0.2초마다 조작 29종 중 하나 | 없음 |
 | 3-1 이동 | `move` | 1초마다 0 주행 / 1 방향 정렬 | `drive`와 `pivot`이 0.2초마다 실제 조작을 선택 |
 | 4A-1~4A-5 굴착 | `scoop` | 0.2초마다 조작 29종 중 하나 | 없음 |
+| 4A-6 굴착·성토 | `scoop` | 빈 버킷부터 성토까지 0.2초마다 조작 29종 중 하나 | 없음 |
 | 4B-1 성토 | `dump` | 굴착 정책에서 흙을 인계받은 뒤 0.2초마다 조작 29종 중 하나 | 인계 전에는 `scoop`이 조작 |
 | 5-1 최종 통합 | `final` | 1초마다 0 이동 / 1 토공 | 3-1 이동은 `drive`나 `pivot`을 선택한다. 토공은 적재 인계 전 `scoop`, 인계 후 `dump`를 실행한다. |
 
@@ -34,7 +35,7 @@ Isaac Lab에서 하나의 정책으로 여러 굴삭기를 병렬 제어하며 �
 
 `SAVE_EVERY`는 완료 에피소드 기준 저장 간격이다. PPO의 업데이트 주기는 `--rollout`으로 결정한다. 여러 판이 같은 결정에서 종료되면 서로 다른 저장 회차에 같은 가중치가 기록될 수 있다. 실행별 실제 설정은 `settings.json`에 남는다. [학습 루프와 인자 기본값](../../Experiments/IsaacPivot/train.py) · [네트워크](../../Experiments/IsaacPivot/policy.py)
 
-**Unity 4A-5 추가 학습**은 같은 FEE `scoop` 정책의 actor·critic 가중치와 누적 회차를 읽는다. Unity 워커들이 같은 정책으로 배치 분량의 에피소드를 끝내면, 완료된 궤적의 GAE를 계산하고 전체 배치로 4 epoch를 갱신한다. 학습률은 0.0001, clip ε는 0.2이다. Isaac이 내보낸 `.bin`에서 시작하면 Unity의 Adam 모멘트는 0으로 시작하고, Unity가 저장한 `.bin`에서 다시 시작하면 모멘트와 업데이트 수도 복원된다. [추가 학습 노트북](4/Unity_FEE_4A-5_이어학습.ipynb) · [Unity PPO 업데이트](../../Assets/Scripts/DigOnlyPpoPolicy.cs)
+**Unity 4A-5·4A-6 추가 학습**은 같은 FEE `scoop` 정책의 actor·critic 가중치와 누적 회차를 읽는다. Unity 워커들이 같은 정책으로 배치 분량의 에피소드를 끝내면, 완료된 궤적의 GAE를 계산하고 전체 배치로 4 epoch를 갱신한다. 학습률은 0.0001, clip ε는 0.2이다. Isaac이 내보낸 `.bin`에서 시작하면 Unity의 Adam 모멘트는 0으로 시작하고, Unity가 저장한 `.bin`에서 다시 시작하면 모멘트와 업데이트 수도 복원된다. [4A-5 추가 학습](4/Unity_FEE_4A-5_이어학습.ipynb) · [4A-6 추가 학습](4/Unity_FEE_4A-6_이어학습.ipynb) · [Unity PPO 업데이트](../../Assets/Scripts/DigOnlyPpoPolicy.cs)
 
 ## 관측 165개
 
