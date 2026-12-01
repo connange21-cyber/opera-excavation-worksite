@@ -1,8 +1,9 @@
 """Reece/McKyes 2D soil wedge with uniform surcharge and zero blade adhesion.
 
 The force is the resultant at incipient failure of a wide blade. Runtime
-uses the acute rake between the moving tooth face and the local soil tangent
-in the vertical plane of travel. Depth is vertical soil cover above the tip.
+uses the acute rake between the moving tooth face and the horizontal in the
+vertical plane of travel. Archived settings can use the local soil tangent.
+Depth is vertical soil cover above the tip.
 Cohesion and surcharge are in Pa, mass density in kg/m3, and force in N.
 See S. Singh, 1995, section 5.1.2.1, equations 8–11, figures 55–56:
 https://publications.ri.cmu.edu/storage/publications/pub_files/pub1/singh_sanjiv_1995_3/singh_sanjiv_1995_3.pdf
@@ -32,6 +33,7 @@ def load_settings(path=None, *, training_preset=None, preview_soil=None):
             settings.pop("interface_friction_rad_range", None)
         if "blade_width_m" in override and "interface_friction_deg" in override:
             settings.pop("failure_angle_model", None)
+            settings.pop("failure_angle_reference", None)
         if "density_kg_m3" in override and "unit_weight_kn_m3_range" not in override:
             settings.pop("unit_weight_kn_m3_range", None)
         settings.update(override)
@@ -75,6 +77,8 @@ def load_settings(path=None, *, training_preset=None, preview_soil=None):
             raise ValueError("unit_weight_kn_m3_range must contain two ordered positive unit weights in kN/m³.")
     if settings.get("failure_angle_model", "minimum_ng") not in ("minimum_ng", "vt_6_11"):
         raise ValueError("Unknown FEE failure_angle_model.")
+    if settings.get("failure_angle_reference", "surface") not in ("surface", "horizontal"):
+        raise ValueError("Unknown FEE failure_angle_reference.")
     if "mound_height_m" in settings:
         height = settings["mound_height_m"]
         if (not isinstance(height, list) or len(height) != 2
@@ -207,7 +211,7 @@ def reaction_components(settings, rake_deg=None, *, interface_friction_rad=None)
 
 
 def contact_angles(face_w, direction_xy, surface_gradient, *, include_reaction=False, interface_friction_deg=0.,
-                   interface_friction_rad=None):
+                   interface_friction_rad=None, horizontal_reference=False):
     """Effective rake, signed grade and section validity; optionally return (opposing, up) unit load."""
     import torch
 
@@ -217,10 +221,11 @@ def contact_angles(face_w, direction_xy, surface_gradient, *, include_reaction=F
     along = (face_w[..., :2] * direction_xy).sum(-1)
     up = face_w[..., 2]
     grade = (surface_gradient * direction_xy).sum(-1)
-    # Dot and cross with (1, grade) in section coordinates. Its length cancels
-    # in atan2. The modeled tooth is two-sided; reversing the measurement axis
-    # reverses the signed slope but preserves the acute face-to-ground angle.
-    rake = torch.rad2deg(torch.atan2((up - along * grade).abs(), (along + up * grade).abs()))
+    # Dot and cross with the reference tangent in section coordinates.
+    if horizontal_reference:
+        rake = torch.rad2deg(torch.atan2(up.abs(), along.abs())).expand_as(grade)
+    else:
+        rake = torch.rad2deg(torch.atan2((up - along * grade).abs(), (along + up * grade).abs()))
     slope = torch.rad2deg(torch.atan(grade))
     length_sq = along.square() + up.square()
     valid = ((direction_xy.square().sum(-1) > .5) & (length_sq > 1e-10) & torch.isfinite(grade)
@@ -264,13 +269,15 @@ def wedge_directions(friction_deg):
 
 def solve_wedge_batch(settings, rake_deg, friction_deg, *, surface_slope_deg=None, directions=None,
                       interface_friction_rad=None):
-    """Solve per-lane/strip Nγ, Nc, Nq and β above the local terrain tangent."""
+    """Solve per-lane/strip Nγ, Nc, Nq and β above the configured reference."""
     import torch
 
     delta = torch.as_tensor(math.radians(settings["interface_friction_deg"]) if interface_friction_rad is None
                             else interface_friction_rad, dtype=torch.float64, device=rake_deg.device)
     if delta.ndim == 1 and rake_deg.ndim == 2:
         delta = delta[:, None]
+    if settings.get("failure_angle_reference") == "horizontal":
+        surface_slope_deg = None
     slope = torch.as_tensor(0. if surface_slope_deg is None else surface_slope_deg,
                             dtype=torch.float64, device=rake_deg.device)
     if slope.ndim == 1 and rake_deg.ndim == 2:

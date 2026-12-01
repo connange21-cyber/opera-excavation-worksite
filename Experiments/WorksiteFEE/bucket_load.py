@@ -49,7 +49,7 @@ class BucketLoadPanel:
                 self.ground = ui.Label("Bucket / rigid ground (up): -- N")
                 self.soil = ui.Label("Blade / soil model (up): -- N")
                 self.boom = ui.Label("Boom target / actual: -- deg")
-                self.wedge = ui.Label("Blade / surface: --")
+                self.wedge = ui.Label("Rake: --")
                 self.material = ui.Label("Soil / blade friction: --")
         self.preview_rows = None
         self.next_update = 0.
@@ -113,5 +113,6 @@ class BucketLoadPanel:
             [depths[strip], *(f[0].reshape(-1)[strip] for f in fields), contact.interface_friction_rad[0]]).tolist()
         self.material.text = (f"Interface δ {delta:.4f} rad   Failure β {beta:.1f}°" if depth > 0
                               else f"Interface δ {delta:.4f} rad   Failure β --")
-        self.wedge.text = (f"Rake {rake:.1f}°   Grade {grade:+.1f}°   Nγ {ng:.2f}   Nc {nc:.2f}   Nq {nq:.2f}"
-                           if depth > 0 else "Blade / surface: --")
+        reference = "level" if contact.horizontal_reference else "surface"
+        self.wedge.text = (f"Rake ({reference}) {rake:.1f}°   Grade {grade:+.1f}°   Nγ {ng:.2f}   Nc {nc:.2f}   Nq {nq:.2f}"
+                           if depth > 0 else f"Rake ({reference}): --")

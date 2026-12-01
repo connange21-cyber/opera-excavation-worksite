@@ -36,7 +36,8 @@ class PhysicsLedgerTest(unittest.TestCase):
         self.bodies = BodyFixture(2, 20)
         self.world = SimpleNamespace(count=2, device="cpu", grain_radius=.10, scene=Scene(grains=self.bodies),
                                      yielded=torch.tensor([True, False]),
-                                     fee_contact=SimpleNamespace(settings=load_settings()), snap={})
+                                     fee_contact=SimpleNamespace(settings=dict(load_settings(), failure_angle_reference="surface")),
+                                     snap={})
         self.soil = PhysicalSoil(self.world)
         self.cut = torch.tensor([[3.55, 0.], [3.55, 0.]])
         self.fill = torch.tensor([[0., 3.55], [0., 3.55]])
@@ -102,15 +103,65 @@ class PhysicsLedgerTest(unittest.TestCase):
         self.assertAlmostEqual(s.net_fill_m3[0].item(), -.002, places=7)
         self.assertAlmostEqual(s.retained_a_in_b_m3[0].item(), 0., places=7)
 
-    def test_single_dump_step_rewards_net_delivery_and_one_terminal_bonus(self):
+    def make_dump_task(self, phase=1):
         world = SoilTestWorld(2)
         world.scene, world.grain_radius, world.device = self.world.scene, .10, "cpu"
         world.settings, world.tail = {}, torch.zeros(2, 7)
-        expert = FixedExpert(6)
-        with self.assertRaisesRegex(ValueError, "4B-1"):
-            FeeSoil(world, 2, "cpu", 1, "unity", 42, stage="dump", phase=2, scoop_policy=expert)
-        task = FeeSoil(world, 2, "cpu", 1, "unity", 42, stage="dump", phase=1, scoop_policy=expert)
+        task = FeeSoil(world, 2, "cpu", 1, "unity", 42, stage="dump", phase=phase, scoop_policy=FixedExpert(6))
         task.reset(2)
+        return task
+
+    def test_loaded_approach_pays_for_new_ground_only_and_leaves_success_to_deposition(self):
+        task = self.make_dump_task()
+        task.fill.zero_()
+        tip = task.s["tip_position"]
+        tip[:] = torch.tensor([5.45, 0, 2.])  # 4 m from B's edge.
+        task.soil.payload_a_m3.fill_(.060)
+        task._start_dump(torch.arange(2))
+
+        def advance(x, loads, expected):
+            tip[:, 0] = torch.tensor(x)
+            task.soil.payload_a_m3[:] = torch.tensor(loads)
+            reward, success = task._dump_reward(task.learning_mask)
+            torch.testing.assert_close(reward, torch.tensor(expected))
+            self.assertFalse(success.any())
+            self.assertFalse(task.phase_score.any())
+
+        # A half-distance advance carrying half the initial A soil earns .075.
+        # Lane 1 traverses the same distance empty, then reloads outside B.
+        advance([3.45, 3.45], [.030, 0.], [.075, 0.])
+        advance([5.45, 5.45], [.060, .060], [0., 0.])
+        advance([3.45, 3.45], [.060, .060], [0., 0.])
+        # Lane 0 now carries extra material; load weighting is capped at one.
+        advance([1.45, 1.45], [.075, .060], [.15, .15])
+        advance([0., 0.], [.030, .010], [0., 0.])
+        torch.testing.assert_close(task.dump_approach_reward, torch.tensor([.225, .15]))
+        torch.testing.assert_close(task.peak_dump_entry_load_m3, torch.tensor([.075, .060]))
+        task.reset_lanes([1])
+        torch.testing.assert_close(task.dump_approach_reward, torch.tensor([.225, 0.]))
+        torch.testing.assert_close(task.peak_dump_entry_load_m3, torch.tensor([.075, 0.]))
+
+    def test_dump_approach_ignores_scoop_and_handoff_inside_or_touching_the_footprint(self):
+        task = self.make_dump_task()
+        task.fill.zero_()
+        tip = task.s["tip_position"]
+        tip[:] = torch.tensor([0., 0., 3.])
+        task.soil.payload_a_m3.fill_(.060)
+        reward, _ = task._dump_reward(task.learning_mask)
+        self.assertFalse(reward.any() or task.peak_dump_entry_load_m3.any())
+        tip[1, 0] = 1.450005  # A few micrometres outside: no near-zero normalization.
+        task._start_dump(torch.arange(2))
+        torch.testing.assert_close(task.peak_dump_entry_load_m3, torch.tensor([.060, 0.]))
+        with patch.object(task.soil, "step"):
+            task.world.tip[:] = torch.tensor([0., 0., 5.])
+            _, reward, _ = task.step(task.brake)
+            self.assertFalse(reward.any() or task.dump_approach_reward.any())
+            torch.testing.assert_close(task.peak_dump_entry_load_m3, torch.tensor([.060, .060]))
+
+    def test_single_dump_step_rewards_net_delivery_and_one_terminal_bonus(self):
+        with self.assertRaisesRegex(ValueError, "4B-1"):
+            self.make_dump_task(phase=2)
+        task = self.make_dump_task()
         # Both lanes have 60 L of A material in the bucket. A prior 9 L deposit in B is excluded.
         task.soil.payload_a_m3.fill_(.060)
         task.soil.retained_a_in_b_m3.fill_(.009)
@@ -159,6 +210,19 @@ class PhysicsLedgerTest(unittest.TestCase):
         torch.testing.assert_close(self.soil.spawned_count, count)
         self.assertAlmostEqual((start-self.soil.height).sum().item()*CELL_AREA, self.soil.grain_volume, places=6)
         self.assertAlmostEqual(self.soil.net_cut_m3.sum().item(), 0., places=7)
+
+    def test_horizontal_wedge_clips_to_the_real_top_of_each_cell(self):
+        contact = self.world.fee_contact
+        contact.settings = load_settings()
+        contact.cut_direction_xy = torch.tensor([[1., 0.], [-1., 0.]])
+        contact.failure_angle_deg = torch.full((2, 5), 45.)
+        soil = PhysicalSoil(self.world)
+        cells = torch.tensor([[.375, .375, .625], [-.375, -.375, -.625]])
+        # At equal distance a bank is still above the plane after flat ground has run out.
+        heights_above_toe = torch.tensor([[.20, .40, .40], [.20, .40, .40]])
+        depth, coverage = soil._horizontal_wedge(heights_above_toe, cells, torch.zeros_like(cells), .70)
+        torch.testing.assert_close(depth[:, 1] * coverage[:, 1], torch.full((2,), .045))
+        torch.testing.assert_close(coverage[:, [0, 2]], torch.zeros(2, 2))
 
     def test_floor_credit_is_debited_by_geometric_cut_and_reset_by_deposition(self):
         self.world.flat_cut_correction = True

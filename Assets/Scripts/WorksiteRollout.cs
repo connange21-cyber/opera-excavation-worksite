@@ -24,6 +24,7 @@ public sealed class WorksiteJob
     public string pivotGoal;
     public bool simpleTurnTest;
     public bool fee;
+    public bool useCurrentFeeSettings;
     public int materialEpisode;
     public WorksiteFeeSoil.ManualMaterial previewMaterial;
     public int episode, seed, version, phase;
@@ -85,6 +86,7 @@ public sealed class WorksiteRolloutMetrics
     public int pivot_edge_contacts;
     public float pivot_rear_contact_reward, pivot_edge_penalty, pivot_side_tilt_penalty, pivot_supported_turn_deg;
     public float scoop_aim_progress_reward, scoop_aim_worsening_penalty;
+    public float dump_approach_reward, peak_dump_entry_load_m3;
     public float scoop_anchored_aim_deg, scoop_live_aim_deg, scoop_cut_radius_m;
     public bool scoop_chassis_stopped;
     public float phase_score;

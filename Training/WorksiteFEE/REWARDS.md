@@ -49,9 +49,13 @@
 
 | 단계 | 보상과 감점 | 성공 조건과 종료 보너스 |
 |---|---|---|
-| 4B-1 성토 | `ΔD = 현재 D − 직전 D` | 처음 `D ≥ 0.70`에 도달한 스텝에 +1점을 추가하고 성공 종료 |
+| 4B-1 성토 | A 흙을 담고 B에 접근한 점수(한 판 최대 +0.30) + `ΔD = 현재 D − 직전 D` | 처음 `D ≥ 0.70`에 도달한 스텝에 +1점을 추가하고 성공 종료 |
 
-[Isaac 준비·성토 보상](../../Experiments/IsaacPivot/soil_task.py) · [Unity 성토 보상](../../Assets/Scripts/Worksite/dump/DumpRewards.cs) · [Unity 토량·출처 추적](../../Assets/Scripts/SoilParticleSettings.cs)
+접근 거리는 버킷 날 끝을 수평면에 투영해 B 사각형까지 잰 최단거리다. 인계 순간 거리를 `d₀`라 하면, 이전 최단거리보다 더 줄인 거리 `Δd`에 대해 `0.30 × (Δd / d₀) × min(1, 현재 버킷의 A 토량 / 인계 시 A 토량)`점을 준다. 인계 때 4 m 떨어져 있었고 흙을 전부 유지한 채 처음 2 m까지 접근하면 +0.15점이다. 같은 구간을 왕복하거나 B 위에 머물면 접근 점수는 0이다. 빈 버킷으로 움직여도 최단거리는 갱신한다. B 위에서 인계하면 접근 점수는 0이고 성토량부터 채점한다.
+
+새 FEE 성토 실행의 `episodes.csv`에서 `dump_approach_reward`는 한 판의 접근 점수 합계, `peak_dump_entry_load_m3`는 인계 시점부터 버킷 날이 B 위에 있을 때 기록한 최대 A 적재량(m³)이다. 예를 들어 두 번째 값이 0.060이면 A 흙 60 L를 실은 채 B까지 간 적이 있다. 실제로 전달한 양에 대한 성공률은 기존과 같이 `success`와 `phase_score`로 확인한다.
+
+[Isaac 운반 보상](../../Experiments/WorksiteFEE/tasks.py) · [Isaac 준비·성토량 판정](../../Experiments/IsaacPivot/soil_task.py) · [Unity 성토 보상](../../Assets/Scripts/Worksite/dump/DumpRewards.cs) · [Unity 토량·출처 추적](../../Assets/Scripts/SoilParticleSettings.cs)
 
 ## 실패, 성공률, 두 엔진에서의 비교
 

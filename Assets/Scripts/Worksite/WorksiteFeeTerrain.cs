@@ -112,7 +112,7 @@ public partial class SoilParticleSettings
     RockObjectDetector lastFeeGrain;
 
     // toe is the current bottom of the mobilized blade. The swept bed behind it is flat.
-    // In front the failure plane makes angle beta with the local free surface.
+    // In front the failure plane makes angle beta with the selected reference.
     internal double ExcavateFeeWedge(BucketRocks bucket, Vector3 toe, Vector3 forward, float depth,
                                      float bladeWidth, float betaDeg, float sweptLength, float maxReach = float.PositiveInfinity)
     {
@@ -126,14 +126,13 @@ public partial class SoilParticleSettings
         Vector3 localToe = toe - origin;
         float slope = (Fee.HasContactAngles ? Fee.SurfaceSlopeDeg : 0f) * Mathf.Deg2Rad;
         float beta = betaDeg * Mathf.Deg2Rad;
-        // Project the toe-to-surface intersection of the failure ray onto world XZ.
-        // Depth is a vertical cover, so normal cover in the section is depth*cos(slope).
-        float normalCover = depth * Mathf.Cos(slope);
-        float forwardAngle = beta + slope;
-        // A finite-width bucket cannot sustain the plane-strain mechanism arbitrarily far
-        // ahead of its teeth. Truncate the footprint at one blade width, preserving beta.
-        float forwardRun = normalCover * Mathf.Max(0, Mathf.Cos(forwardAngle)) / Mathf.Sin(beta);
-        float reach = Mathf.Min(Mathf.Min(forwardRun, bladeWidth), maxReach);
+        bool horizontal = Fee.HorizontalFailureReference;
+        float forwardAngle = horizontal ? beta : beta + slope;
+        // In horizontal mode the sampled terrain clips the ray inside the bounded footprint.
+        // Archived cuts use the intersection with the tangent at the lip to bound the search.
+        float reach = Mathf.Min(bladeWidth, maxReach);
+        if (!horizontal)
+            reach = Mathf.Min(reach, depth * Mathf.Cos(slope) * Mathf.Max(0, Mathf.Cos(forwardAngle)) / Mathf.Sin(beta));
         // Follow the actual oriented tooth face. A heel pointing ahead of the toe,
         // or deeper into the soil, cannot bound an extra rear failure region.
         Vector2 face = Fee.FaceInSection;
@@ -156,7 +155,9 @@ public partial class SoilParticleSettings
         var centroids = new Vector3[rect.height, rect.width];
         float verticalTolerance = spacing.y / 32766f;
         float sampleStep = Mathf.Min(spacing.x, spacing.z);
-        bool thin = reach + sweptLength + rearReach <= 2f*sampleStep/WedgeSubdivisions;
+        // A horizontal plane can cross a shallow soil layer well inside its search bound.
+        float nominalReach = horizontal ? Mathf.Min(reach, depth / tangent) : reach;
+        bool thin = nominalReach + sweptLength + rearReach <= 2f*sampleStep/WedgeSubdivisions;
         float maxThickness = -1;
 
         // Do not jump a second bank across a resolved air gap along the failure plane.

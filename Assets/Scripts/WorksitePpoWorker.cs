@@ -152,7 +152,8 @@ public sealed class WorksitePpoWorker : MonoBehaviour
         bool combined = settings.stage == "combined";
         if (settings.fee && !preview && (settings.stage != "scoop" || settings.phase != 5))
             throw new InvalidOperationException("Unity FEE fine-tuning supports scoop phase 5 (4A-5).");
-        site.SetFeeEnabled(settings.fee, settings.materialEpisode, combined ? settings.move : settings.policy);
+        string feePolicy = preview && settings.useCurrentFeeSettings ? null : (combined ? settings.move : settings.policy);
+        site.SetFeeEnabled(settings.fee, settings.materialEpisode, feePolicy);
         if (observations.Length != site.ActiveObservationCount)
             observations = new float[site.ActiveObservationCount];
         if (combined && !preview) throw new InvalidOperationException("Stage 5 is available in policy preview.");

@@ -20,7 +20,7 @@ public sealed class WorksiteFeeSoil
     {
         public float blade_width_m, rake_deg, interface_friction_deg, density_kg_m3, gravity_m_s2, surcharge_pa;
         public float[] interface_friction_rad_range, unit_weight_kn_m3_range;
-        public string failure_angle_model;
+        public string failure_angle_model, failure_angle_reference;
         public float normal_stiffness_n_m, tangential_stiffness_n_m;
         public float turn_rate_deg_s, turn_max_torque_nm, turn_gain_nm_s;
         public Profile[] profiles;
@@ -75,6 +75,7 @@ public sealed class WorksiteFeeSoil
     public bool HasContactAngles { get; private set; }
     public float ContactRakeDeg { get; private set; }
     public float SurfaceSlopeDeg { get; private set; }
+    internal bool HorizontalFailureReference => settings.failure_angle_reference == "horizontal";
     internal Vector2 FaceInSection { get; private set; }
     public float GravityFactor { get; private set; }
     public float CohesionFactor { get; private set; }
@@ -140,6 +141,9 @@ public sealed class WorksiteFeeSoil
         if (!string.IsNullOrEmpty(settings.failure_angle_model) &&
             settings.failure_angle_model != "minimum_ng" && settings.failure_angle_model != ApproximateFailureAngle)
             throw new InvalidOperationException($"Unknown FEE failure angle model: {settings.failure_angle_model}.");
+        if (!string.IsNullOrEmpty(settings.failure_angle_reference) &&
+            settings.failure_angle_reference != "surface" && settings.failure_angle_reference != "horizontal")
+            throw new InvalidOperationException($"Unknown FEE failure angle reference: {settings.failure_angle_reference}.");
         // Older Unity-only material snapshots may omit the Isaac normal stiffness.
         if (settings.normal_stiffness_n_m == 0f) settings.normal_stiffness_n_m = 60000f;
         if (!float.IsFinite(settings.normal_stiffness_n_m) || settings.normal_stiffness_n_m <= 0)
@@ -330,11 +334,12 @@ public sealed class WorksiteFeeSoil
         float dz = Mathf.Lerp(h01 - h00, h11 - h10, gx - ix) / spacing.z;
         float grade = dx * horizontalDirection.x + dz * horizontalDirection.z;
         SurfaceSlopeDeg = Mathf.Atan(grade) * Mathf.Rad2Deg;
-        // Acute angle between two lines in the vertical travel section; reversing a
-        // sweep changes the signed grade but not the inclination of the physical face.
-        ContactRakeDeg = Mathf.Atan2(Mathf.Abs(y - x*grade), Mathf.Abs(x + y*grade)) * Mathf.Rad2Deg;
+        // Retain the signed grade for the terrain footprint and archived surface-relative cuts.
+        float referenceGrade = HorizontalFailureReference ? 0f : grade;
+        ContactRakeDeg = Mathf.Atan2(Mathf.Abs(y - x*referenceGrade), Mathf.Abs(x + y*referenceGrade)) * Mathf.Rad2Deg;
         var faceInSection = new Vector2(x, y).normalized;
-        HasContactAngles = SolveWedge(Mathf.Clamp(ContactRakeDeg, 1f, 90f), SurfaceSlopeDeg, faceInSection, FrictionDeg, cotBetaPhi);
+        float referenceSlope = HorizontalFailureReference ? 0f : SurfaceSlopeDeg;
+        HasContactAngles = SolveWedge(Mathf.Clamp(ContactRakeDeg, 1f, 90f), referenceSlope, faceInSection, FrictionDeg, cotBetaPhi);
         return HasContactAngles;
     }
 

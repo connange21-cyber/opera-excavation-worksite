@@ -75,6 +75,8 @@ class SoilBladeContact:
         self.floor_indent = torch.zeros_like(self.trial_n)
         self.actual_sweep = torch.zeros_like(self.trial_n)
         self.unresolved_sweep = torch.zeros_like(self.trial_n)
+        self.cut_direction_xy = torch.zeros_like(self.elastic)
+        self.horizontal_reference = settings.get("failure_angle_reference") == "horizontal"
         if getattr(world, "flat_cut_correction", False) and world.grain_count:
             self.hinges = world.robot.find_bodies(["boom", "arm", "bucket"], preserve_order=True)[0]
         self.cohesion = torch.zeros_like(self.trial_n)
@@ -106,7 +108,7 @@ class SoilBladeContact:
         if self.directions is not None:
             self.directions[1][ids] = wedge_directions(self.friction[ids])[1]
         for field in (*self.factors, self.depth_m, self.rake_deg, self.surface_slope_deg,
-                      self.failure_angle_deg, self.wedge_valid):
+                      self.failure_angle_deg, self.wedge_valid, self.cut_direction_xy):
             field[ids] = 0
         self.engaged[ids] = False
         self.prev[ids] = self.world.snap["tip_position"][ids]
@@ -187,14 +189,14 @@ class SoilBladeContact:
         self.depth_m = torch.where(contact[:, None], depth_m, 0.) if depth_m.ndim == 2 else d
         # A stationary blade holding mobilized shear retains the loaded direction.
         travel = torch.where(signed_step.abs() > 1e-6, signed_step, old_deflection)
-        direction_xy = torch.where((travel < 0)[:, None], -fore, fore)
+        self.cut_direction_xy = torch.where((travel < 0)[:, None], -fore, fore)
         if surface_gradient is None:
             # Analytical rigs may have a level reference. Worksite supplies its current terrain here.
             surface_gradient = self.depth_m.new_zeros((*self.depth_m.shape, 2))
         face_w = rotate_bucket_vectors(self.face_local, q)
         self.rake_deg, self.surface_slope_deg, section, horizontal, upward = contact_angles(
-            face_w, direction_xy, surface_gradient, include_reaction=True,
-            interface_friction_rad=self.interface_friction_rad)
+            face_w, self.cut_direction_xy, surface_gradient, include_reaction=True,
+            interface_friction_rad=self.interface_friction_rad, horizontal_reference=self.horizontal_reference)
         ng, nc, nq, self.failure_angle_deg, admissible = solve_wedge_batch(
             s, self.rake_deg, self.friction, surface_slope_deg=self.surface_slope_deg,
             directions=self.directions, interface_friction_rad=self.interface_friction_rad)

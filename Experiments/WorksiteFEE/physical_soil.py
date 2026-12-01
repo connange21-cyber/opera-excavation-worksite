@@ -160,6 +160,23 @@ class PhysicalSoil(WorksiteSoil):
         self._settled_s[lanes, slots] = 0.
         self._source_a[lanes, slots] = 0.
 
+    def _horizontal_wedge(self, depth, dx, dy, width):
+        """Clip the forward failure ray against each real height cell in the blade footprint."""
+        contact = self.world.fee_contact
+        along = dx * contact.cut_direction_xy[:, :1] + dy * contact.cut_direction_xy[:, 1:]
+        # The horizontal rake, material and hence beta are shared across the strips.
+        beta = contact.failure_angle_deg.reshape(self.world.count, -1)[:, :1]
+        tangent = torch.deg2rad(beta).tan()
+        # Keep the swept bed behind the lip; cap the forward reach at one blade width.
+        start = (along - CELL_SIZE_M / 2).clamp(-.12, width)
+        end = (along + CELL_SIZE_M / 2).clamp(-.12, width)
+        end = torch.minimum(end, depth / tangent.clamp_min(1e-8))
+        covered = (end - start).clamp_min(0.)
+        # Average the piecewise-linear cut thickness over the covered cell interval.
+        positive_run = (end.clamp_min(0.).square() - start.clamp_min(0.).square()).clamp_min(0.)
+        depth = (depth - tangent * positive_run / (2 * covered.clamp_min(1e-8))).clamp_min(0.)
+        return depth, covered / CELL_SIZE_M
+
     def _release(self, previous, tip, quat, position, xyz, active):
         # Pending micro-cuts follow world cells as the 5x5 stencil moves with the lip.
         # Soil stays on the raster until one whole particle can be placed outside the mouth.
@@ -175,10 +192,11 @@ class PhysicalSoil(WorksiteSoil):
         length = (sx.square()+sy.square()).sqrt().clamp_min(1e-6)
         sx, sy = sx[:, None]/length[:, None], sy[:, None]/length[:, None]
         dx, dy = self.positions[ix] - tip[:, :1], self.positions[iy] - tip[:, 1:2]
-        width = self.world.fee_contact.settings["blade_width_m"]
+        contact = self.world.fee_contact
+        width = contact.settings["blade_width_m"]
+        horizontal_reference = contact.settings.get("failure_angle_reference") == "horizontal"
         lateral = dx*sx + dy*sy
         area = ((width/2 + CELL_SIZE_M/2 - lateral.abs()) / CELL_SIZE_M).clamp(0, 1)
-        area *= ((.12 + CELL_SIZE_M/2 - (dx*sy - dy*sx).abs()) / CELL_SIZE_M).clamp(0, 1) * CELL_AREA
         travel = tip - previous
         advance = (travel[:, :1]*sy - travel[:, 1:2]*sx).abs()
         advance += .15 * (travel[:, :1]*sx + travel[:, 1:2]*sy).abs() + (-travel[:, 2:3]).clamp_min(0)
@@ -186,7 +204,6 @@ class PhysicalSoil(WorksiteSoil):
         in_map = ((tip[:, :2] >= LOW_XY_M) & (tip[:, :2] < -LOW_XY_M)).all(-1)
         floor_path = getattr(self.world, "flat_cut_correction", False)
         if floor_path:
-            contact = self.world.fee_contact
             on_floor = contact.floor_indent > 0
             # Debit soil above the blade at this part of its width, including
             # when the outer tooth is downhill of a centre tooth in free air.
@@ -198,6 +215,11 @@ class PhysicalSoil(WorksiteSoil):
             depth = torch.where(on_floor[:, None], (top + contact.floor_indent[:, None]).clamp_min(0), depth)
             floor_pending = self._failed_floor[self._lanes, ix, iy]
             pending = torch.where(on_floor[:, None], floor_pending, pending)
+        if horizontal_reference:
+            depth, coverage = self._horizontal_wedge(depth, dx, dy, width)
+        else:
+            coverage = ((.12 + CELL_SIZE_M/2 - (dx*sy - dy*sx).abs()) / CELL_SIZE_M).clamp(0, 1)
+        area *= coverage * CELL_AREA
         enabled = active & in_map & ((depth * area).sum(1) > 0) & ~self.live.all(1)
         pending *= enabled[:, None]
         capacity = (depth * area - pending).clamp_min(0)

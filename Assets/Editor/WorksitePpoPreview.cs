@@ -24,7 +24,7 @@ public sealed class WorksitePpoPreview : EditorWindow
         {
             var name = names[i] switch {
                 "heading_align" => "방향 정렬 (±0.5° · 2초 유지)",
-                "deposit" when fee => $"성토 (A 흙 {WorksiteStageEpisode.DumpFraction:0%} 전달 시 +1점)",
+                "deposit" when fee => $"성토 (적재 접근 +{WorksiteStageEpisode.DumpApproachMaxReward:0.##}점까지 · {WorksiteStageEpisode.DumpFraction:0%} 전달 시 +1점)",
                 _ => names[i]
             };
             labels[i] = WorksiteJob.StepId(stage, i + 1, fee) + "  " + name;
@@ -40,6 +40,7 @@ public sealed class WorksitePpoPreview : EditorWindow
     [SerializeField] int pivotGoalIndex;
     [SerializeField] bool simpleTurnTest;
     [SerializeField] bool fee;
+    [SerializeField] bool useArchivedFeeSettings;
     [SerializeField] int materialEpisode;
     [SerializeField] WorksiteFeeSoil.ManualMaterial manualMaterial = WorksiteFeeSoil.ManualMaterial.PreviewDefaults;
     [SerializeField] string[] checkpoints = new string[5];
@@ -114,7 +115,13 @@ public sealed class WorksitePpoPreview : EditorWindow
             if (GUILayout.Button(new GUIContent("FEE 굴착 수동 테스트", "지금 선택한 맵 시드와 수동 지반으로 4A-2 굴착을 시작합니다.")))
                 OpenManualFeeDig();
             fee = EditorGUILayout.Toggle("FEE 지반 · 165개 관측", fee);
-            if (fee) DrawManualSoil();
+            if (fee)
+            {
+                DrawManualSoil();
+                useArchivedFeeSettings = EditorGUILayout.Toggle(
+                    new GUIContent("정책에 저장된 FEE 설정 사용", "해제하면 현재 프로젝트의 수평 기준 설정으로 시연합니다."),
+                    useArchivedFeeSettings);
+            }
             int selected = EditorGUILayout.Popup("단계", mode, Modes);
             if (selected != mode) { mode = selected; phaseIndex = 0; }
             if (mode < WorksiteJob.Stages.Length)
@@ -245,7 +252,8 @@ public sealed class WorksitePpoPreview : EditorWindow
                 drive = checkpoints[0], pivot = checkpoints[1], move = checkpoints[2], scoop = checkpoints[3],
                 dump = checkpoints[4], phase = mode < WorksiteJob.Stages.Length ? phaseIndex + 1 : 0,
                 seconds = seconds, timeScale = speed, seed = seed, evaluate = true, fee = fee,
-                materialEpisode = materialEpisode, previewMaterial = manualMaterial };
+                materialEpisode = materialEpisode, previewMaterial = manualMaterial,
+                useCurrentFeeSettings = !useArchivedFeeSettings };
             if (!fee && !mapOnly && settings.stage == "pivot" && settings.phase >= 2)
                 settings.pivotGoal = PivotGoalSettings[pivotGoalIndex];
             settings.simpleTurnTest = !fee && !mapOnly && settings.stage == "pivot" && settings.phase == 2 && simpleTurnTest;

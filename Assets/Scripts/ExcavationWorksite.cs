@@ -366,9 +366,10 @@ public sealed class ExcavationWorksite : MonoBehaviour
             GUILayout.Label($"날 접촉 실측 {f.MeasuredForce.magnitude:F0} N   추가 전단 모델 {f.AddedShearN:F0} N");
             if (!Map.VirtualGoal)
             {
+                string rakeReference = f.HorizontalFailureReference ? "수평" : "지표";
                 GUILayout.Label(f.HasContactAngles
-                    ? $"날–지표 각도 α {f.ContactRakeDeg:F1}°   진행 방향 지표 경사 {f.SurfaceSlopeDeg:+0.0;-0.0;0.0}°"
-                    : "날–지표 각도 α —   진행 방향 지표 경사 —");
+                    ? $"날 각도 α ({rakeReference} 기준) {f.ContactRakeDeg:F1}°   지표 경사 {f.SurfaceSlopeDeg:+0.0;-0.0;0.0}°"
+                    : $"날 각도 α ({rakeReference} 기준) —   지표 경사 —");
                 if (f.HasContactAngles)
                     GUILayout.Label($"Nγ {f.GravityFactor:F2}    Nc {f.CohesionFactor:F2}    Nq {f.SurchargeFactor:F2}    β {f.FailureAngleDeg:F1}°");
             }

@@ -125,7 +125,63 @@ public static class WorksiteFeeChecks
         Check(true, 1, 1f);
         Check(false, 1, 0f);
         Check(false, 2, 1f);
-        Debug.Log("WORKSITE FEE DUMP PASS signed progress, exact 70% threshold, single +1 bonus, legacy phases");
+        VerifyDumpApproach(site, fee: true);
+        VerifyDumpApproach(site, fee: false);
+        Debug.Log("WORKSITE FEE DUMP PASS loaded approach, signed delivery, exact 70% threshold, single +1 bonus, legacy phases");
+    }
+
+    static void VerifyDumpApproach(ExcavationWorksite site, bool fee)
+    {
+        const System.Reflection.BindingFlags fields = System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.NonPublic;
+        var type = typeof(WorksiteStageEpisode);
+        var begin = type.GetMethod("BeginDump", fields);
+        var reward = type.GetMethod("DumpReward", fields);
+        site.SetFeeEnabled(fee);
+        var episode = new WorksiteStageEpisode(site, "dump", 42, 60f, 1);
+        episode.Tick(.6f);
+        var metrics = (WorksiteRolloutMetrics)type.GetField("metrics", fields).GetValue(episode);
+        Bounds box = site.Map.FillZone;
+        var tip = site.Map.Tip;
+        var original = tip.position;
+        // Move the measured blade marker horizontally above the real B bounds.
+        void Position(float outside) => tip.position = new Vector3(box.max.x + outside, box.max.y + 5f, box.center.z);
+        void Begin(float outside)
+        {
+            Position(outside);
+            begin.Invoke(episode, new object[] { .075f, 0f });
+        }
+        void Sample(float outside, float carriedM3, float expectedFeeReward)
+        {
+            Position(outside);
+            metrics.payload_a_m3 = carriedM3;
+            float actual = (float)reward.Invoke(episode, null);
+            if (Mathf.Abs(actual - (fee ? expectedFeeReward : 0f)) > .00001f || episode.Success || episode.PhaseScore != 0f)
+                throw new Exception($"Unexpected dump approach reward {actual} at distance {outside} with load {carriedM3}.");
+        }
+        try
+        {
+            Begin(4f);
+            Sample(4f, .075f, 0f);
+            Sample(3f, .075f, .075f);
+            Sample(2f, .0375f, .0375f);
+            Sample(3f, .075f, 0f);
+            Sample(2f, .075f, 0f);
+            Sample(1f, 0f, 0f);
+            Sample(2f, .075f, 0f);
+            Sample(1f, .075f, 0f);
+            Sample(-.25f, .090f, .075f);
+            Sample(-.25f, .050f, 0f);
+            if (Mathf.Abs(metrics.dump_approach_reward - (fee ? .1875f : 0f)) > .00001f ||
+                Mathf.Abs(metrics.peak_dump_entry_load_m3 - (fee ? .090f : 0f)) > .00001f)
+                throw new Exception("Unexpected total approach reward or peak load above B.");
+            Begin(-.25f); // Handoff already above B.
+            Sample(2f, .075f, 0f);
+            Sample(-.25f, .02f, 0f);
+            if (metrics.dump_approach_reward != 0f || metrics.peak_dump_entry_load_m3 != (fee ? .075f : 0f))
+                throw new Exception("Unexpected approach credit or entry load for a handoff inside B.");
+        }
+        finally { tip.position = original; }
     }
 
     static float[,] Heights(TerrainData data)
@@ -187,6 +243,7 @@ public static class WorksiteFeeChecks
         // Historical snapshots contain neither angle setting; replay their old solver and δ.
         var archived = System.Text.Json.Nodes.JsonNode.Parse(JsonUtility.ToJson(settings)).AsObject();
         archived.Remove("failure_angle_model");
+        archived.Remove("failure_angle_reference");
         archived.Remove("interface_friction_rad_range");
         var legacy = new WorksiteFeeSoil(map, 42, 0, archived.ToJsonString(),
             new WorksiteFeeSoil.ManualMaterial { custom = true, frictionDeg = 25f });
@@ -195,9 +252,13 @@ public static class WorksiteFeeChecks
             throw new Exception("Archived material did not reproduce its fixed friction and minimum-Nγ failure angle.");
         settings.interface_friction_rad_range = new[] { 12f * Mathf.Deg2Rad, 12f * Mathf.Deg2Rad };
         settings.interface_friction_deg = 12f;
-        var soil = new WorksiteFeeSoil(map, 42, 0, JsonUtility.ToJson(settings), new WorksiteFeeSoil.ManualMaterial {
+        var material = new WorksiteFeeSoil.ManualMaterial {
             custom = true, cohesionKpa = 2f, frictionDeg = 25f
-        });
+        };
+        var horizontal = new WorksiteFeeSoil(map, 42, 0, JsonUtility.ToJson(settings), material);
+        var oldReference = System.Text.Json.Nodes.JsonNode.Parse(JsonUtility.ToJson(settings)).AsObject();
+        oldReference.Remove("failure_angle_reference");
+        var soil = new WorksiteFeeSoil(map, 42, 0, oldReference.ToJsonString(), material);
         var update = typeof(WorksiteFeeSoil).GetMethod("UpdateContactAngles",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
             ?? throw new MissingMethodException(nameof(WorksiteFeeSoil), "UpdateContactAngles");
@@ -221,6 +282,8 @@ public static class WorksiteFeeChecks
             // On this uphill face Eq. 6-11 points behind the tooth in world space.
             Test(90, 62.25f, 27.75f, 0, 0, 0, 0);
             Test(90, -62.25f, 27.75f, 57.625f, 1.4881838, 1.2706122, 987.7435);
+            foreach (float grade in new[] { 0f, 62.25f, -62.25f })
+                Test(90, grade, 90, 26.5f, 1.7589386, 4.5521948, 2002.901, reference: horizontal);
         }
         finally
         {
@@ -228,8 +291,10 @@ public static class WorksiteFeeChecks
             UnityEngine.Object.Destroy(plate);
         }
 
-        void Test(float face, float slope, float alpha, float beta, double ng, double nc, double force, bool reverse = false)
+        void Test(float face, float slope, float alpha, float beta, double ng, double nc, double force,
+                  bool reverse = false, WorksiteFeeSoil reference = null)
         {
+            var measured = reference ?? soil;
             for (int z = 0; z < 17; ++z)
             for (int x = 0; x < 17; ++x)
                 heights[z,x] = .5f + (z-8) * scale.z * Mathf.Tan(slope * Mathf.Deg2Rad) / scale.y;
@@ -237,20 +302,20 @@ public static class WorksiteFeeChecks
             Vector3 faceAxis = Vector3.back * Mathf.Cos(face * Mathf.Deg2Rad) + Vector3.up * Mathf.Sin(face * Mathf.Deg2Rad);
             plate.transform.SetPositionAndRotation(tip, Quaternion.FromToRotation(Vector3.up, faceAxis));
             var direction = reverse ? Vector3.back : Vector3.forward;
-            bool valid = (bool)update.Invoke(soil, new object[] {blade, tip, direction});
+            bool valid = (bool)update.Invoke(measured, new object[] {blade, tip, direction});
             float expectedSlope = reverse ? -slope : slope;
             if (beta == 0)
             {
-                if (valid || soil.HasContactAngles) throw new Exception("A backward failure ray was accepted.");
+                if (valid || measured.HasContactAngles) throw new Exception("A backward failure ray was accepted.");
                 return;
             }
             // The terrain stores quantized heights; the reference plane angles are exact.
-            float limit = soil.HorizontalLimitN(.2f);
-            Debug.Log($"FEE_CONTACT_RAKE reverse={reverse} face_deg={face:F1} slope_deg={soil.SurfaceSlopeDeg:F3} alpha_deg={soil.ContactRakeDeg:F3} beta_deg={soil.FailureAngleDeg:F1} Ng={soil.GravityFactor:F6} Nc={soil.CohesionFactor:F6} Nq={soil.SurchargeFactor:F6} horizontal_n={limit:F3}");
-            if (!valid || !soil.HasContactAngles || Mathf.Abs(soil.ContactRakeDeg-alpha) > .06f ||
-                Mathf.Abs(soil.SurfaceSlopeDeg-expectedSlope) > .06f || Mathf.Abs(soil.FailureAngleDeg-beta) > .04f ||
-                Math.Abs(soil.GravityFactor-ng) > .002 || Math.Abs(soil.CohesionFactor-nc) > .003 ||
-                Math.Abs(soil.SurchargeFactor-2*ng) > .004 || Math.Abs(limit-force) > 2)
+            float limit = measured.HorizontalLimitN(.2f);
+            Debug.Log($"FEE_CONTACT_RAKE reverse={reverse} face_deg={face:F1} slope_deg={measured.SurfaceSlopeDeg:F3} alpha_deg={measured.ContactRakeDeg:F3} beta_deg={measured.FailureAngleDeg:F1} Ng={measured.GravityFactor:F6} Nc={measured.CohesionFactor:F6} Nq={measured.SurchargeFactor:F6} horizontal_n={limit:F3}");
+            if (!valid || !measured.HasContactAngles || Mathf.Abs(measured.ContactRakeDeg-alpha) > .06f ||
+                Mathf.Abs(measured.SurfaceSlopeDeg-expectedSlope) > .06f || Mathf.Abs(measured.FailureAngleDeg-beta) > .04f ||
+                Math.Abs(measured.GravityFactor-ng) > .002 || Math.Abs(measured.CohesionFactor-nc) > .003 ||
+                Math.Abs(measured.SurchargeFactor-2*ng) > .004 || Math.Abs(limit-force) > 2)
                 throw new Exception($"Unexpected contact-angle coefficients/force at face {face}°, slope {slope}°.");
         }
     }
@@ -336,6 +401,23 @@ public static class WorksiteFeeChecks
                 throw new Exception("Re-excavating below B's initial surface must produce negative net fill and zero additional A cut.");
             Debug.Log($"FEE_PREVIEW_VOLUME_TEST B_after_recut_l={1000*soil.TerrainFillVolume:F3} A_l={1000*soil.TrainingInsideCutM3:F3}");
         }
+
+        // A 45° world-space failure ray extends farther through an ascending
+        // bank than through flat soil at the same initial depth.
+        var bank = (float[,])flat.Clone();
+        for (int z = cz; z <= cz + 8; ++z)
+        for (int x = cx - 5; x <= cx + 5; ++x)
+            bank[z,x] += .5f * (z-cz) * spacing.z / spacing.y;
+        soil.ResetTrainingEpisode(cut, fill, bank);
+        var bankBefore = Heights(data);
+        float bankDepth = 1.6f * spacing.z;
+        var bankToe = center + Vector3.up * ((bankBefore[cz,cx] - .5f) * spacing.y - bankDepth);
+        var bankArgs = new object[] { bucket, bankToe, Vector3.forward, bankDepth, width, 45f, 0f, float.PositiveInfinity };
+        double bankRemoved = (double)excavate.Invoke(soil, bankArgs);
+        var bankAfter = Heights(data);
+        if (bankRemoved <= 0 || bankAfter[cz+3,cx] >= bankBefore[cz+3,cx] || bankAfter[cz+5,cx] != bankBefore[cz+5,cx])
+            throw new Exception("The horizontal failure plane did not stop at the actual bank surface.");
+        Debug.Log($"FEE_HORIZONTAL_BANK_PASS removed_l={bankRemoved * 1000:F3}");
 
         // The 6.12 mm front footprint fits between two of the 15.625 mm subcolumn centers.
         // Its prism volume should be recovered at all offsets, and only on the first pass.

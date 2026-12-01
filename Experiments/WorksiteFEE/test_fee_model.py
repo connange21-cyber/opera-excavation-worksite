@@ -76,7 +76,8 @@ class EarthmovingForceTests(unittest.TestCase):
             torch.testing.assert_close(v, torch.full_like(v, -math.cos(math.radians(67.))))
             torch.testing.assert_close(reverse_h, torch.full_like(reverse_h, math.sin(math.radians(43.))))
             phi = tensor([25.])
-            ng, nc, nq, beta, valid = solve_wedge_batch(self.cfg, rake, phi, surface_slope_deg=slope)
+            cfg = dict(self.cfg, failure_angle_reference="surface")
+            ng, nc, nq, beta, valid = solve_wedge_batch(cfg, rake, phi, surface_slope_deg=slope)
             self.assertTrue(valid.all())
             torch.testing.assert_close(beta, tensor([[44., 34., 54.]]))
             torch.testing.assert_close(ng, tensor([[1.166365, 1.341648, 1.307205]]), atol=1e-5, rtol=0.)
@@ -96,15 +97,28 @@ class EarthmovingForceTests(unittest.TestCase):
         torch.testing.assert_close(rake, torch.full_like(rake, 28.))
         torch.testing.assert_close(h, torch.full_like(h, math.cos(math.radians(12.))))
         torch.testing.assert_close(v, torch.full_like(v, math.sin(math.radians(12.))))
-        ng, nc, _, beta, valid = solve_wedge_batch(self.cfg, rake, rake.new_tensor([25.]), surface_slope_deg=slope)
+        cfg = dict(self.cfg, failure_angle_reference="surface")
+        ng, nc, _, beta, valid = solve_wedge_batch(cfg, rake, rake.new_tensor([25.]), surface_slope_deg=slope)
         self.assertEqual(valid.tolist(), [[False, True]])
         torch.testing.assert_close(beta, rake.new_tensor([[0., 57.5]]))
         horizontal = .70 * (1600. * 9.81 * .20**2 * ng + 2000. * .20 * nc) * h
         torch.testing.assert_close(horizontal, rake.new_tensor([[0., 985.145]]), rtol=0., atol=.01)
 
+        horizontal_rake, actual_slope, measured = contact_angles(
+            slopes.new_tensor([[0., 0., 1.]]), slopes.new_tensor([[1., 0.]]), slopes, horizontal_reference=True)
+        torch.testing.assert_close(horizontal_rake, slopes.new_tensor([[90., 90.]]))
+        torch.testing.assert_close(actual_slope, slope)
+        ng, nc, _, beta, valid = solve_wedge_batch(
+            self.cfg, horizontal_rake, rake.new_tensor([25.]), surface_slope_deg=actual_slope)
+        self.assertTrue((measured & valid).all())
+        torch.testing.assert_close(beta, slopes.new_tensor([[26.5, 26.5]]))
+        force = .70 * (1600. * 9.81 * .20**2 * ng + 2000. * .20 * nc) * h
+        torch.testing.assert_close(force, slopes.new_full((1, 2), 2002.901), rtol=0., atol=.01)
+
     def test_archived_minimum_ng_keeps_original_forward_plane_search(self):
         rake = torch.tensor([90., 90.], dtype=torch.float64)
-        cfg = dict(self.cfg, failure_angle_model="minimum_ng", interface_friction_deg=0.)
+        cfg = dict(self.cfg, failure_angle_model="minimum_ng", failure_angle_reference="surface",
+                   interface_friction_deg=0.)
         ng, nc, nq, beta, valid = solve_wedge_batch(
             cfg, rake, torch.zeros_like(rake), surface_slope_deg=rake.new_tensor([62., 89.5]))
         self.assertEqual(valid.tolist(), [True, False])

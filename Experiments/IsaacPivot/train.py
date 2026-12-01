@@ -39,6 +39,7 @@ STEPS = {
 }
 CHILDREN = {"move": ("drive", "pivot"), "dump": ("scoop",)}
 SOIL_METRICS = ("cut_m3", "payload_a_m3", "deposited_a_m3", "start_dump_load_m3", "phase_score")
+FEE_DUMP_METRICS = ("dump_approach_reward", "peak_dump_entry_load_m3")
 FEE_MOUND_METRICS = ("initial_mound_height_m", "initial_mound_volume_m3")
 
 
@@ -290,6 +291,9 @@ def train(world, args, *, mastery=None):
         if args.stage == "dump":
             from .soil_task import DUMP_SUCCESS_FRACTION
             cfg["dump_rules"] = dict(progress_reward="change in fraction of handoff A load retained in B",
+                                     approach_reward="new closest horizontal blade-tip distance to the B footprint, "
+                                                     "as a fraction of handoff distance weighted by remaining A load fraction",
+                                     approach_reward_max=task.dump_approach_scale,
                                      success_fraction=DUMP_SUCCESS_FRACTION,
                                      success_reward=task.dump_success_bonuses[task.phase])
     (out / "settings.json").write_text(json.dumps(cfg, indent=2, default=str), encoding="utf-8")
@@ -315,6 +319,8 @@ def train(world, args, *, mastery=None):
             extra_columns = ("teeth_contact_s", "turn_stop_s")
         elif args.stage in ("scoop", "dump"):
             extra_columns = SOIL_METRICS
+            if fee and args.stage == "dump":
+                extra_columns += FEE_DUMP_METRICS
         writer.writerow(
             (
                 "episode",
@@ -369,7 +375,7 @@ def train(world, args, *, mastery=None):
                     signals.extend((task.teeth_contact_seconds, task.turn_stop_seconds))
                 elif args.stage in ("scoop", "dump"):
                     signals.append(task.end_codes)
-                    signals.extend(getattr(task, name) for name in SOIL_METRICS)
+                    signals.extend(getattr(task, name) for name in extra_columns)
                 stats = torch.stack(signals, dim=1)[finished].tolist()
                 if fee:
                     emitted = task.soil.spawned_count if world.grain_count else torch.zeros_like(world.yield_ticks)
